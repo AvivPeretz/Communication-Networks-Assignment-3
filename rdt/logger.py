@@ -34,10 +34,10 @@ class EventLogger:
        the log is complete even if the program is stopped with Ctrl+C.
     2. ``log`` builds the record: timestamp, role, event name, then the given fields.
     3. ``verbose=True`` prints every event; otherwise only events logged with
-       ``console=True`` are printed.
+       ``console=True`` are printed. ``quiet=True`` prints nothing (used by the tests).
     """
 
-    def __init__(self, path: Path | None, role: str, verbose: bool = False) -> None:
+    def __init__(self, path: Path | None, role: str, verbose: bool = False, quiet: bool = False) -> None:
         """Open the log file (or log to memory only when ``path`` is None).
 
         How it works:
@@ -48,6 +48,7 @@ class EventLogger:
         self.path = path
         self.role = role
         self.verbose = verbose
+        self.quiet = quiet
         self.records: list[dict[str, Any]] = []
         self._file: TextIO | None = None
         if path is not None:
@@ -71,7 +72,7 @@ class EventLogger:
         if self._file is not None:
             self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
             self._file.flush()
-        if console or self.verbose:
+        if (console or self.verbose) and not self.quiet:
             print(self.format_for_console(record), flush=True)
         return record
 

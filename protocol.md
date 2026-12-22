@@ -75,7 +75,66 @@ the datagram.
 
 ## 2. The connection
 
-*(Filled in at milestone 2.)*
+The server serves **one client at a time** (D-15). A connection goes through three
+phases.
+
+### 2.1 Handshake
+
+```text
+client                                   server
+  | SYN (window, timeout, file_name)  ---->  |  LISTEN -> SYN_RECEIVED
+  | <---- SYN-ACK (max_msg_size, limit_from_seq=0, rwnd=64, dynamic)
+  | ACK  ---->                                |  SYN_RECEIVED -> ESTABLISHED
+  | DATA 0, DATA 1, ...                       |
+```
+
+- The client sends SYN and waits **one timeout** (`timeout` from its config) for the
+  SYN-ACK. Without an answer it sends SYN again, at most **6 times** in total, then gives
+  up with "no SYN-ACK after 6 attempts" (D-09).
+- The SYN-ACK is where the client learns the maximum message size. The client never
+  takes it from its own configuration (D-05, D-11).
+- After sending the ACK the client starts sending DATA at once.
+
+### 2.2 Transfer
+
+DATA segments go from client to server, and every DATA is answered by one DATA-ACK
+(section 3).
+
+### 2.3 Closing
+
+```text
+client                                   server
+  | (every DATA acknowledged)                 |
+  | FIN (seq = total_segments, total_bytes, sha256)  ---->  saves the file, checks it
+  | <---- FIN-ACK (ok, received_bytes)                       ESTABLISHED -> CLOSED (linger)
+```
+
+- The client sends FIN only when **every segment is acknowledged**, so the server already
+  holds the whole file when FIN arrives (D-14).
+- The server joins the segments, saves the file, compares size and SHA-256 with the FIN,
+  and answers FIN-ACK with `ok`. The client reports success only if `ok` is true.
+- The client waits one timeout for the FIN-ACK and resends FIN up to **8 times** in total.
+- After the FIN-ACK the server stays in CLOSED for **3 client timeouts** (like TCP's
+  TIME_WAIT) and answers every repeated FIN with the same FIN-ACK. Then it frees the
+  connection.
+
+### 2.4 What happens when each message is lost
+
+| Lost message | Who notices | Recovery |
+|---|---|---|
+| SYN | client: no SYN-ACK within one timeout | client resends SYN (same SYN, attempt 2, 3, ...) |
+| SYN-ACK | client: no SYN-ACK within one timeout | client resends SYN; the server is in SYN_RECEIVED, logs `DUPLICATE_SYN` and resends SYN-ACK **without resetting anything** |
+| ACK (handshake) | nobody needs to wait for it | the server stays in SYN_RECEIVED until the first **DATA** (or, for an empty file, the FIN) arrives. Both prove the client got the SYN-ACK, so the server completes the handshake then (`HANDSHAKE_COMPLETE by=DATA`) (D-10) |
+| DATA | client: timer or three duplicate ACKs | retransmission (section 3) |
+| DATA-ACK | client: a later cumulative DATA-ACK covers it; otherwise the timer | an ACK is cumulative, so the next one replaces a lost one |
+| FIN | client: no FIN-ACK within one timeout | client resends FIN |
+| FIN-ACK | client: no FIN-ACK within one timeout | client resends FIN; the server (CLOSED, lingering) logs `DUPLICATE_FIN` and resends FIN-ACK |
+| everything, for good | client: retry limit reached | client stops and reports why; the server drops a connection that stays silent for 25 client timeouts (at least 5 s) |
+
+A **duplicate SYN** (from a lost SYN-ACK, or a SYN duplicated by the network) never resets
+a connection: it only makes the server resend the SYN-ACK. A SYN from **another** client
+while one is being served is logged as `SYN_IGNORED` and gets no answer, so that client
+retries until the server is free.
 
 ---
 
@@ -224,3 +283,141 @@ python -m unittest discover -s tests -t . -v
 - **Why:** asking the client for the server's maximum size would contradict D-05.
 - **Effect:** `rdt/config.py`, `prompt_config`.
 - **Checked by:** `tests/test_config.py`, `InteractiveInputTest`.
+
+### D-09: Handshake retries: one timeout per attempt, at most 6 SYNs
+- **Milestone:** 2
+- **Question:** Section 5 asks to handle a handshake message that does not arrive in
+  time, but does not say how long to wait or how often to retry.
+- **Options:** wait forever; a separate handshake timeout; the configured `timeout`, with
+  a retry limit.
+- **Decision:** the client waits the configured `timeout` for the SYN-ACK and sends SYN at
+  most `MAX_HANDSHAKE_ATTEMPTS = 6` times. The SYN carries the client's `window` and
+  `timeout`: the server needs the window for dynamic sizes (D-12) and the timeout to know
+  how long to linger after closing (D-14).
+- **Why:** one timeout value for every retransmission keeps the configuration simple. Six
+  attempts survive several losses in a row and still end in a clear error when no server
+  is running.
+- **Effect:** `client.py`, `_handshake`; `rdt/packet.py`, `make_syn`.
+- **Checked by:** `tests/test_connection.py`: SYN lost, SYN-ACK lost, every SYN lost (gives up after 6).
+
+### D-10: A lost handshake ACK is recovered by the first DATA or FIN; a duplicate SYN never resets
+- **Milestone:** 2
+- **Question:** If the third handshake message is lost, the server never sees it, while the
+  client has already moved on to sending DATA.
+- **Options:** the client waits for a confirmation of its ACK (a fourth message); the server
+  accepts the first DATA as proof.
+- **Decision:** the server stays in SYN_RECEIVED and completes the handshake when the first
+  DATA, or the FIN of an empty file, arrives from the same address. A SYN from the current
+  client before CLOSED makes the server resend SYN-ACK and nothing else: segments already
+  received are kept.
+- **Why:** the client sends DATA and FIN only after receiving the SYN-ACK, so either one
+  proves the handshake succeeded. This is also what TCP does. Resetting on a duplicate SYN
+  would throw away an active transfer (CLAUDE.md, requirement 8).
+- **Effect:** `server.py`, `_handle_syn`, `_handle_data`, `_handle_fin`, `_complete_handshake`.
+- **Checked by:** `tests/test_connection.py`: ACK lost (empty file, recovered by FIN),
+  duplicated SYN; `tests/test_transfer.py`: ACK lost with data (recovered by DATA).
+
+### D-11: The size limit is announced per sequence number (`limit_from_seq`)
+- **Milestone:** 2
+- **Question:** Where does the client learn the maximum message size, and how does a
+  change of size stay correct when larger segments are still unacknowledged?
+- **Options:** a size only in the SYN-ACK; "the newest size applies from now on"; a size
+  bound to a first sequence number.
+- **Decision:** every size announcement is the pair `(limit_from_seq, max_msg_size)`:
+  "segments numbered `limit_from_seq` and above carry at most `max_msg_size` bytes". The
+  SYN-ACK carries the first pair `(0, maximum_msg_size)`. Every DATA-ACK repeats the newest
+  pair. Both sides keep the list of pairs (`SizeSchedule`). The client cuts segment N with
+  the limit of N, only when N is first sent. A retransmission reuses the same bytes, and
+  those bytes were legal for N. The server checks each DATA against the limit of its
+  sequence number and logs `DATA_REJECTED` if it is larger.
+- **Why:** "the newest size applies now" would make a retransmission of an older, larger
+  segment illegal, and the segment could never be delivered. Binding the limit to sequence
+  numbers gives every segment exactly one limit, forever.
+- **Effect:** `rdt/size_schedule.py`; `server.py`, `_send_syn_ack`, `_send_data_ack`,
+  `_handle_data`; `client.py`, `_handshake` (and the segment cutting of milestone 3).
+- **Checked by:** `tests/test_connection.py`, `test_size_limit_comes_from_the_server`;
+  `tests/test_size_schedule.py`; the dynamic size tests of milestone 4.
+
+### D-12: Dynamic message size policy: a fixed cycle, announced ahead of the window
+- **Milestone:** 2 (implemented with the server, exercised in milestone 4)
+- **Question:** With `dynamic message size:True`, when and how does the server change the
+  size, and which sequence number does a new size start at?
+- **Options:** random sizes; sizes driven by load; a fixed, repeatable cycle.
+- **Decision:**
+  - Every time the newest limit has been in force for `DYNAMIC_HOLD_SEGMENTS = 8` segments
+    (the cumulative ACK has reached `limit_from_seq + 8`), the server moves to the next
+    value of the cycle `maximum_msg_size × (1, 1/2, 1/4, 1/2, 1, ...)`, rounded down and at least 1.
+  - The new limit starts at `limit_from_seq = ack + 1 + W`, where
+    `W = min(client window from the SYN, rwnd)`.
+- **Why:** the client may only send segments below `send_base + W` (send_base ≤ ack + 1),
+  so no segment numbered `ack + 1 + W` or above can have been cut yet. The new limit
+  therefore never applies to a segment that already exists. The client can send segment
+  `limit_from_seq` only after it has received a DATA-ACK with `ack ≥ limit_from_seq − W`,
+  and every such DATA-ACK carries the new pair. Waiting until the previous limit's first
+  segment has arrived means no announcement can be skipped. A fixed cycle shrinks and grows
+  the size and is repeatable.
+- **Effect:** `server.py`, `_maybe_change_size_limit`.
+- **Checked by:** milestone 4 dynamic size test (the client never sends above the limit;
+  the server logs no `DATA_REJECTED`; the hash matches).
+
+### D-14: Closing: FIN after the last ACK, with size and SHA-256; FIN-ACK; server lingers
+- **Milestone:** 2
+- **Question:** The assignment does not define closing, but the server must know when the
+  data ends, and the closing exchange must survive a lost message.
+- **Options:** send the file size in the SYN; an "end" flag on the last DATA; a FIN exchange.
+- **Decision:** after every DATA is acknowledged, the client sends FIN with
+  `seq = total_segments`, `total_bytes` and `sha256`. The server saves the file, checks size
+  and hash, and answers FIN-ACK with `ok`. The client resends FIN after one timeout, at most
+  `MAX_FIN_ATTEMPTS = 8` times. After the FIN-ACK the server lingers for
+  `3 × client timeout` (`LINGER_TIMEOUT_FACTOR`) and answers repeated FINs with the same
+  FIN-ACK.
+- **Why:** with dynamic sizes the number of segments is not known in advance, so the end
+  must be announced after the fact. Sending FIN only after the last ACK means FIN never
+  races with data. The hash in FIN lets the server verify the result itself
+  (CLAUDE.md, requirement 7). The linger covers a lost FIN-ACK, because the client resends
+  FIN after one timeout.
+- **Effect:** `client.py`, `_close_connection`; `server.py`, `_handle_fin`.
+- **Checked by:** `tests/test_connection.py`: FIN lost, FIN-ACK lost.
+
+### D-15: One client at a time; `--once`; a silent client is dropped
+- **Milestone:** 2
+- **Question:** What does the server do with several clients, and with a client that
+  disappears?
+- **Options:** parallel connections; one at a time.
+- **Decision:** one connection at a time. A SYN from another address while busy is logged
+  (`SYN_IGNORED`) and not answered, so that client keeps retrying. A connection silent for
+  `25 × client timeout` (at least 5 s) is aborted (`CONNECTION_ABORTED`). That is longer
+  than the client's own give-up time of 15 consecutive timeouts. Without `--once` the server
+  serves one client after another until Ctrl+C. With `--once` it exits after the first
+  connection ends (used by tests and the comparison script).
+- **Why:** CLAUDE.md excludes parallel clients. The idle limit keeps a crashed client from
+  blocking the server forever.
+- **Effect:** `server.py`, `_handle_syn`, `_check_timers`, `serve`.
+- **Checked by:** `tests/test_connection.py` (every test uses `--once` behavior).
+
+### D-16: Where the server saves the file
+- **Milestone:** 2
+- **Question:** Under which name and in which folder does the server save the file?
+- **Options:** a fixed name; the name sent by the client.
+- **Decision:** the SYN carries the source file's base name. The server keeps only the last
+  path component, so a name like `../../x` cannot leave the folder, and saves under
+  `received/<name>` (`--output-dir` changes the folder). `received/` is in `.gitignore`.
+- **Why:** keeping the name makes it obvious which file arrived. The name comes from the
+  network, so it is sanitized.
+- **Effect:** `server.py`, `safe_file_name`, `_save_file`.
+- **Checked by:** every transfer test reads the file back from the output folder.
+
+### D-17: Control packets are never dropped or delayed by the emulation
+- **Milestone:** 2
+- **Question:** Does the emulated loss and delay apply to SYN, ACK, FIN and to the server's
+  packets?
+- **Options:** all packets; DATA only.
+- **Decision:** DATA only, on the client, before `sendto` (section 11.1 says "each DATA
+  packet"). Control packets and everything the server sends go straight to the socket. The
+  loss of control packets is tested with a test-only proxy (`tests/harness.py`,
+  `LossyProxy`), not with program features.
+- **Why:** this follows the text of section 11.1 and keeps the comparison of the
+  algorithms about DATA loss only.
+- **Effect:** `client.py`, `_send_control`; `server.py`, `_send`.
+- **Checked by:** `tests/test_connection.py` (control loss through the proxy); milestone 4
+  emulation tests.
