@@ -261,16 +261,21 @@ these and never asks which algorithm is running (D-32).
   capped at 64 (the receive window).
 - `on_ack` is called for every **new** ACK (also partial ACKs during recovery),
   `on_loss` once per congestion event, and `on_timeout` on every timeout.
+- In slow start one ACK adds at most **2** segments, however many it acknowledges, so an
+  ACK that jumps over a filled hole cannot lift cwnd from 1 to ssthresh at once (D-37).
+- A timeout while the window is already 1 (no new ACK since the previous timeout) is the
+  same congestion event timed out again: it does not reduce `Wmax` or `ssthresh` again (D-38).
 - Every change of the window is logged as `CWND_CHANGE` (section 4).
 
 #### CUBIC (section 11.2), constants C = 0.4, β = 0.7
 
 | Event | Update |
 |---|---|
-| new ACK, `cwnd < ssthresh` (slow start) | `cwnd = min(cwnd + newly_acked, ssthresh)` |
+| new ACK, `cwnd < ssthresh` (slow start) | `cwnd = min(cwnd + min(newly_acked, 2), ssthresh)`: at most 2 segments per ACK (D-37) |
 | new ACK, congestion avoidance | `cwnd = W(t) = C·(t − K)³ + W_origin`, where `t` = seconds since the epoch began (a new epoch starts if none is running) |
-| loss (3 duplicate ACKs) | `Wmax = cwnd`; `cwnd = β·cwnd` (≥ 1); `ssthresh = cwnd` (≥ 2); new epoch now |
+| loss (3 duplicate ACKs) | `Wmax = cwnd`; `cwnd = β·cwnd` (≥ 1); `ssthresh = cwnd` (≥ 2); new epoch now. Exception: if the new cwnd is below ssthresh (only when cwnd was under 2.86, so ssthresh was raised to its minimum of 2), the sender is in slow start and the epoch starts at the first ACK of congestion avoidance (D-38) |
 | timeout | `Wmax = cwnd`; `ssthresh = β·cwnd` (≥ 2); `cwnd = 1`; no epoch until slow start ends |
+| repeated timeout, window still 1 (no new ACK since the last timeout) | `Wmax` and `ssthresh` are kept; `cwnd` stays 1 (D-38) |
 
 When an epoch starts (D-31): if `Wmax > cwnd`, then `W_origin = Wmax` and
 `K = cbrt((Wmax − cwnd)/C)`. After a loss, `cwnd = β·Wmax`, so this is exactly
@@ -284,10 +289,11 @@ The window is `wnd = cwnd + dwnd`, and the client uses `min(wnd, rwnd = 64, wind
 
 | Event | `cwnd` (loss-based, Reno) | `dwnd` (delay-based) |
 |---|---|---|
-| new ACK, slow start | `cwnd = min(cwnd + newly_acked, ssthresh)` | unchanged |
+| new ACK, slow start | `cwnd = min(cwnd + min(newly_acked, 2), ssthresh)` (D-37) | unchanged |
 | new ACK, congestion avoidance | `cwnd += newly_acked / wnd` (about +1 per RTT) | once per RTT, see below |
 | loss (3 duplicate ACKs) | `cwnd = cwnd·(1 − β)`, `ssthresh = cwnd` | `dwnd = max(wnd·(1 − β) − cwnd_new, 0)` |
 | timeout | `cwnd = 1`, `ssthresh = wnd·(1 − β)` | `dwnd = 0` |
+| repeated timeout, window still 1 | `cwnd` stays 1, `ssthresh` is kept (D-38) | stays 0 |
 
 The once-per-RTT step:
 
@@ -330,7 +336,8 @@ exceed it after a reduction (CLAUDE.md rule 14).
 | Event | When | Main fields |
 |---|---|---|
 | `CLIENT_START` | program start | server, file, file_bytes, sha256, config |
-| `HANDSHAKE_SYN_SENT` / `HANDSHAKE_TIMEOUT` | each SYN / no SYN-ACK in time | attempt |
+| `SYN_SENT`, `ACK_SENT`, `FIN_SENT` | a control packet was handed to the socket (these match the PCAP frames; control packets are never emulated) | attempt, type, seq, ack, size, and the packet's extra fields (SYN: window, timeout, file_name; FIN: total_segments, total_bytes, sha256) |
+| `HANDSHAKE_SYN_SENT` / `HANDSHAKE_TIMEOUT` | each SYN / no SYN-ACK in time (logged right after `SYN_SENT`) | attempt |
 | `HANDSHAKE_SYN_ACK_RECEIVED` | SYN-ACK arrived | max_msg_size, limit_from_seq, rwnd, dynamic |
 | `HANDSHAKE_COMPLETE` | ACK sent, data may start | attempts |
 | `CWND_INIT` | start of the data phase | algorithm, window, cwnd, ssthresh (+ dwnd, rtt_ms, base_rtt_ms, diff for Compound) |
@@ -339,7 +346,7 @@ exceed it after a reduction (CLAUDE.md rule 14).
 | `DATA_SENT` | the packet left the queue and `sendto` was called: matches the PCAP frame | DATA fields + queued_ms |
 | `RETRANSMIT` | a segment is sent again | seq, attempt, reason |
 | `TIMER_SET` / `TIMER_STOPPED` | the single timer was (re)started for `send_base` / nothing in flight | seq, reason, expires_in_ms |
-| `TIMEOUT` | the timer expired | seq, consecutive |
+| `TIMEOUT` | the timer expired | seq, consecutive (timeouts in a row without a new ACK), in_flight, allowed_window |
 | `ACK_RECEIVED` | every DATA-ACK | ack, kind (`new`, `duplicate`, `old`, `invalid`), newly_acked, duplicate_count, rtt_ms (null under Karn's rule), send_base |
 | `LOSS_DETECTED` | third duplicate ACK: one congestion event | seq, duplicate_acks, recovery_point |
 | `LOSS_IN_RECOVERY` | three more duplicates inside the same recovery (not a new event) | seq, recovery_point |
@@ -352,12 +359,14 @@ exceed it after a reduction (CLAUDE.md rule 14).
 | `CLOSE_FIN_SENT` / `CLOSE_TIMEOUT` / `CLOSE_FIN_ACK_RECEIVED` | closing exchange | attempt, ok, received_bytes |
 | `TRANSFER_END` | summary | success, algorithm, file_bytes, total_segments, sha256, server_hash_ok, handshake/data/total_seconds, throughput_bytes_per_second, data_transmissions, retransmissions (+ by reason), timeouts, fast_retransmits, dropped, acks_new/duplicate/old, rtt_samples |
 | `TRANSFER_FAILED`, `INVALID_PACKET`, `UNEXPECTED_PACKET`, `IGNORED_PACKET`, `DUPLICATE_SYN_ACK`, `PROTOCOL_ERROR` | errors and ignored packets | reason |
+| `SEND_ERROR` | `sendto` raised ConnectionResetError (Windows); the datagram counts as lost | error |
 
 ### 4.2 Server events
 
 | Event | When | Main fields |
 |---|---|---|
 | `SERVER_START` / `SERVER_STOP` | program start / end | host, port, config, rwnd |
+| `SYN-ACK_SENT`, `DATA-ACK_SENT`, `FIN-ACK_SENT` | a packet was handed to the socket (the server never emulates loss or delay, so each one is a PCAP frame) | type, seq, ack, size, and the packet's extra fields (SYN-ACK: max_msg_size, limit_from_seq, rwnd, dynamic; DATA-ACK: max_msg_size, limit_from_seq, rwnd; FIN-ACK: ok, received_bytes) |
 | `HANDSHAKE_SYN_RECEIVED` | a new connection; SYN-ACK sent | client, client_window, client_timeout, file_name |
 | `DUPLICATE_SYN` | SYN for the current connection: SYN-ACK resent, nothing reset | state, ack |
 | `SYN_IGNORED` | SYN from another client while busy, or invalid | sender, reason |
@@ -409,7 +418,8 @@ Example input files in `examples/`:
 | `controlled_loss.txt` | `drop_segments` forces losses of the first, middle and last segments, and one segment twice |
 | `small_window.txt` | Hebrew text, size 10, window 2 |
 | `dynamic_size.txt` | dynamic message size enabled |
-| `cubic_compare.txt`, `compound_compare.txt` | window 64 for a manual CUBIC or Compound run |
+| `cubic_compare.txt`, `compound_compare.txt` | the CUBIC and Compound recording runs: identical except for `cc`; `large.txt` (105,000 bytes, 1050 segments), window 64, loss 0.005, seed 7 (D-41) |
+| `input.txt`, `hebrew.txt`, `large.txt` | the files sent (7,500 B of text; 4,900 B of Hebrew; `input.txt` repeated 14 times) |
 
 Tests (about 1–2 minutes, standard library only):
 
@@ -428,6 +438,19 @@ python -m venv .venv
 
 It prints the five metrics for each loss level, writes `results/window_loss_<p>.png` and
 `results/summary.json`, and keeps every log under `results/loss_<p>/<algorithm>/`.
+
+The numbers and the graphs can be produced again from those saved logs, without running
+any transfer (D-40):
+
+```bash
+.venv/bin/python compare.py --from-logs                         # reads results/loss_<p>/<algorithm>/
+.venv/bin/python compare.py --from-logs --loss 0.005 --output-dir captures/compare
+```
+
+Each folder needs `client.jsonl`; if `received/` is there too, the saved file is hashed
+again, otherwise the server's verdict from the FIN-ACK (`server_hash_ok`) is used.
+
+How to make the PCAP recordings on macOS is in `RECORDING_GUIDE.md`.
 
 ---
 
@@ -882,7 +905,8 @@ It prints the five metrics for each loss level, writes `results/window_loss_<p>.
 - **Why:** they carry nothing the server needs; sending them would only produce duplicates
   around the FIN.
 - **Effect:** `client.py`, end of `_transfer_data`.
-- **Checked by:** code review (rare in practice; the event appears only when it happens).
+- **Checked by:** `tests/test_edge_cases.py`, `test_queued_copies_are_discarded_at_the_end`
+  (added after the first review; before that this entry said "code review" only).
 
 ### D-30: Windows are floats, capped at 64, rounded down only by the client
 - **Milestone:** 5
@@ -924,6 +948,12 @@ It prints the five metrics for each loss level, writes `results/window_loss_<p>.
 - **Effect:** `rdt/congestion/cubic.py`, `start_epoch`, `on_ack`, `on_timeout`.
 - **Checked by:** `tests/test_cubic.py`: `test_avoidance_without_earlier_loss`,
   `test_timeout`, `test_ack_follows_the_curve`, `test_w_of_t`.
+- **Changed by D-37 and D-38 (milestone 7, final review).** The decision above is kept as
+  written; three of its rules no longer hold exactly:
+  - slow start adds at most 2 segments per ACK, not `newly_acked` (D-37);
+  - a repeated timeout with the window still at 1 keeps `Wmax` and `ssthresh` (D-38);
+  - a loss that leaves cwnd below ssthresh does not start the epoch at the loss; it starts
+    at the first ACK of congestion avoidance (D-38).
 
 ### D-32: One interface for congestion control; when the client calls it
 - **Milestone:** 5
@@ -964,6 +994,68 @@ It prints the five metrics for each loss level, writes `results/window_loss_<p>.
 - **Checked by:** `tests/test_compound.py`, `test_dwnd_grows_shrinks_and_resets` (a real
   transfer whose log has both `dwnd_increase` and `dwnd_decrease`, and dwnd = 0 after the
   timeout); the tuning run above.
+- **Where the numbers above come from (added after the final review):** "diff from 0 to
+  8.4, 38 increases and 13 decreases" were measured in **one** tuning run during
+  milestone 6: a 1,000,000-byte file, segments of 1000 bytes, window 64, loss 0.005,
+  delay 50 ms, timeout 0.3 s, seed 7. That run was made before D-37 and D-38 changed slow
+  start and repeated timeouts, so it cannot be repeated with the current code.
+- **Experiment: α = 1/8 against α = 0.5 (added after the final review).**
+  - *Method:* two copies of the repository, identical except for the line
+    `CTCP_ALPHA` in `rdt/congestion/compound.py` (checked with `diff -r`). Each copy ran
+    `compare.py` with its defaults three times, one invocation after the other on the same
+    Mac, never in parallel: a 2,000,000-byte file, segments of 1000 bytes (2000 segments),
+    window 64, delay 50 ms, timeout 0.3 s, seed 7, loss 0.02 and 0.005. Every one of the
+    24 transfers delivered an identical file, and the same-seed check passed in all 6
+    invocations. "dwnd grew" counts `DWND_UPDATE` events with `dwnd > old_dwnd`.
+  - *Results at loss 0.02* (49 segments dropped in every run):
+
+    | Algorithm | α | Run | Time [s] | Throughput [KB/s] | Retransmissions | Timeouts | Avg window | dwnd grew / shrank | Max dwnd |
+    |---|---|---|---|---|---|---|---|---|---|
+    | Compound | 0.5 | 1 | 9.34 | 214.2 | 49 | 1 | 14.41 | 110 / 18 | 27.13 |
+    | Compound | 0.5 | 2 | 9.78 | 204.6 | 49 | 2 | 14.01 | 113 / 18 | 24.14 |
+    | Compound | 0.5 | 3 | 9.24 | 216.6 | 49 | 0 | 14.53 | 112 / 21 | 30.61 |
+    | Compound | 1/8 | 1 | 14.89 | 134.3 | 49 | 4 | 9.11 | 4 / 2 | 0.13 |
+    | Compound | 1/8 | 2 | 14.97 | 133.6 | 49 | 4 | 9.14 | 4 / 2 | 0.13 |
+    | Compound | 1/8 | 3 | 14.94 | 133.9 | 49 | 4 | 9.12 | 2 / 0 | 0.05 |
+    | CUBIC (6 runs) | – | 1–6 | 41.06 to 41.26 | 48.5 to 48.7 | 49 | 27 | 3.81 to 3.88 | – | – |
+
+  - *Results at loss 0.005* (20 segments dropped in every run):
+
+    | Algorithm | α | Run | Time [s] | Throughput [KB/s] | Retransmissions | Timeouts | Avg window | dwnd grew / shrank | Max dwnd |
+    |---|---|---|---|---|---|---|---|---|---|
+    | Compound | 0.5 | 1 | 6.48 | 308.8 | 20 | 0 | 19.44 | 68 / 25 | 21.75 |
+    | Compound | 0.5 | 2 | 6.75 | 296.6 | 20 | 0 | 18.79 | 66 / 25 | 19.91 |
+    | Compound | 0.5 | 3 | 7.04 | 284.5 | 20 | 0 | 18.09 | 68 / 27 | 18.87 |
+    | Compound | 1/8 | 1 | 8.32 | 240.6 | 20 | 0 | 15.07 | 21 / 8 | 0.59 |
+    | Compound | 1/8 | 2 | 8.32 | 240.5 | 20 | 0 | 15.09 | 22 / 8 | 0.45 |
+    | Compound | 1/8 | 3 | 8.28 | 241.7 | 20 | 0 | 15.11 | 21 / 7 | 0.50 |
+    | CUBIC (6 runs) | – | 1–6 | 13.14 to 13.25 | 151.0 to 152.3 | 20 | 0 | 9.93 to 10.01 | – | – |
+
+  - *What it shows:*
+    - With α = 1/8, dwnd stays below one segment (at most 0.59), as predicted above:
+      the step `α·wnd^0.75 − 1` is zero below wnd 16. Of the roughly 205 `DWND_UPDATE`
+      events per run at loss 0.02, 197 to 199 were "increases" with a step of 0. The log
+      still names them `dwnd_increase` (the branch taken, `diff < γ`), with
+      `old_dwnd == dwnd`. So the "dwnd steps: up" line of `compare.py` counts them; it
+      is a count of decisions, not of real growth. With α = 0.5 every increase was real.
+    - With α = 0.5 the delay-based part works: dwnd reaches 19 to 31 segments, and
+      Compound needs less time than with α = 1/8: 37% less at loss 0.02 (mean 9.46 s
+      against 14.93 s) and 19% less at loss 0.005 (mean 6.76 s against 8.31 s).
+    - Compound with α = 1/8 is still much faster than CUBIC (14.9 s against 41.2 s at
+      loss 0.02). With dwnd near 0, that difference comes from the loss-based part. A
+      likely reason, from the formulas (not measured separately): after a reduction at a
+      small window, CUBIC needs `K = cube_root(Wmax·(1 − β)/C)` seconds to return to
+      `Wmax` (1.55 s, about 31 RTTs, for Wmax = 5), while Compound's Reno-style cwnd
+      grows by about one segment per RTT. Real CUBIC has a "TCP-friendly" region for
+      exactly this case; this implementation follows section 11.2, which does not ask
+      for it (D-31).
+    - Run-to-run variation: CUBIC repeats the same events every time (49 / 27 at 0.02,
+      20 / 0 at 0.005); only its time moves, by at most 0.2 s. Compound with α = 0.5 varies
+      more (0 to 2 timeouts; 9.24 to 9.78 s and 6.48 to 7.04 s), because its dwnd follows
+      measured RTTs, which differ slightly between runs. The order of transmissions then
+      differs, so the same loss decisions hit different segments.
+  - *Decision kept:* α = 0.5 stays the default. With α = 1/8 the delay-based component,
+    which is the point of section 12, has almost no effect in this network.
 
 ### D-34: Compound details: Reno cwnd, dwnd once per RTT and only in avoidance
 - **Milestone:** 6
@@ -1106,3 +1198,42 @@ It prints the five metrics for each loss level, writes `results/window_loss_<p>.
     `ConnectionResetError` (`client.py`, `_sendto`).
 - **Effect:** none, except `_sendto`.
 - **Checked by:** reasoning above; `tests/test_reliability.py` (partial ACK test).
+
+### D-40: Numbers and graphs can be rebuilt from saved logs (`compare.py --from-logs`)
+- **Milestone:** 7 (after the final review)
+- **Question:** Can the five metrics and the window graphs be produced again from the saved
+  logs (for example the logs of a recorded run), without running the transfer again?
+- **Options:** a separate analysis script; a flag in `compare.py` that skips the transfers.
+- **Decision:** a `--from-logs` flag. It reads `<output-dir>/loss_<p>/<algorithm>/client.jsonl`
+  for every loss level and algorithm, and then uses the same `analyse`, table, same-seed
+  check, graph and `summary.json` code as a normal run. No test file is created.
+  Whether the file is intact is checked by hashing the saved file in `received/` against
+  the `sha256` the client logged in TRANSFER_END. If `received/` was not kept, the server's
+  own check from the FIN-ACK (`server_hash_ok`) is used.
+- **Why:** every metric already comes only from the client log (`analyse` never looked at
+  the running processes), so the smallest change was to skip the transfer step. One code
+  path for both modes means the rebuilt numbers cannot drift from the original ones.
+- **Effect:** `compare.py`: `parse_arguments`, new `analyse_saved_run`,
+  `compare_loss_level`, `main`.
+- **Checked by:** `tests/test_compare.py`, `test_rebuilds_numbers_from_saved_logs` (two
+  saved runs give exit code 0 and a `summary.json` with both; a corrupted received file
+  then gives exit code 1). Also run by hand on `results/`: the rebuilt table matched the
+  table of the original run digit for digit.
+
+### D-41: A larger, shared file for the CUBIC and Compound recordings
+- **Milestone:** 7 (after the final review)
+- **Question:** `cubic_compare.txt` and `compound_compare.txt` sent `input.txt`: 7,500 bytes
+  at 100 bytes per segment, only 75 segments. That is a few round trips, too few to show
+  slow start, avoidance and several reductions in a recording.
+- **Options:** a bigger segment count with the same file (smaller `maximum_msg_size`); a
+  bigger file.
+- **Decision:** a new `examples/large.txt`, `input.txt` repeated 14 times (105,000 bytes,
+  1050 segments at 100 bytes; SHA-256 `c4666150…38b0b1`). Both configs point at it and
+  differ only in `cc`. Everything else is unchanged (window 64, timeout 0.3, loss 0.005,
+  delay 50, seed 7).
+- **Why:** the user asked for at least 500 segments and the same file for both runs. A
+  plain-text file built from the existing example stays readable in Wireshark, and is
+  deterministic, so anyone can rebuild it. Keeping segment size 100 keeps each frame small.
+- **Effect:** `examples/large.txt`, `examples/cubic_compare.txt`, `examples/compound_compare.txt`.
+- **Checked by:** both configs run end to end (results in `RECORDING_GUIDE.md`, "what you
+  should see").

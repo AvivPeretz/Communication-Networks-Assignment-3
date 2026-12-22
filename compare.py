@@ -19,6 +19,10 @@ How it fits in the system:
 Run:
     python compare.py                      # loss 0.02 and 0.005, a 2 MB file
     python compare.py --loss 0.01 --size-bytes 500000
+    python compare.py --from-logs          # numbers and graphs again from the saved logs
+
+With ``--from-logs`` nothing is transferred: the logs already saved under
+``<output-dir>/loss_<p>/<algorithm>/`` are read again (D-40).
 """
 
 from __future__ import annotations
@@ -358,22 +362,52 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="timeout in seconds")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="seed of the network emulation")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="where results go")
+    parser.add_argument("--from-logs", action="store_true",
+                        help="do not transfer; rebuild numbers and graphs from <output-dir>/loss_<p>/<algorithm>/")
     return parser.parse_args(argv)
 
 
-def compare_loss_level(loss_prob: float, source: Path, source_hash: str,
-                       args: argparse.Namespace) -> tuple[list[RunResult], bool]:
-    """Run both algorithms at one loss level, print the metrics and draw the graph.
+def analyse_saved_run(algorithm: str, loss_prob: float, run_dir: Path) -> RunResult:
+    """Rebuild one run's ``RunResult`` from its saved folder, without transferring anything.
 
     How it works:
-    1. For each algorithm: a fresh run folder, its config, the transfer, the analysis.
-    2. Print the table and the same-seed check; draw the graph.
-    3. Return the results and whether every check passed.
+    1. Read ``client.jsonl`` from the run folder (FileNotFoundError if it is missing).
+    2. The expected hash is the one the client logged for its source file (TRANSFER_END
+       ``sha256``), so the original file is not needed.
+    3. If the server's ``received/`` folder was kept, hash the saved file again; otherwise
+       fall back to what the server reported in its FIN-ACK (``server_hash_ok``).
+    """
+    events = read_events(run_dir / "client.jsonl")
+    summary = next(event for event in events if event["event"] == "TRANSFER_END")
+    received_dir = run_dir / "received"
+    if received_dir.is_dir():
+        file_ok = file_matches(received_dir, summary["sha256"])
+    else:
+        file_ok = bool(summary["server_hash_ok"])
+    return analyse(algorithm, loss_prob, events, file_ok)
+
+
+def compare_loss_level(loss_prob: float, source: Path | None, source_hash: str,
+                       args: argparse.Namespace) -> tuple[list[RunResult], bool]:
+    """Run (or re-read) both algorithms at one loss level, print the metrics, draw the graph.
+
+    How it works:
+    1. Normal mode, for each algorithm: a fresh run folder, its config, the transfer, the
+       analysis.
+    2. ``--from-logs`` mode: read the run folders that already exist (D-40).
+    3. Print the table and the same-seed check; draw the graph.
+    4. Return the results and whether every check passed.
     """
     print(f"\n=== loss_prob = {loss_prob} ===")
     results, ok = [], True
     for algorithm in ALGORITHMS:
         run_dir = args.output_dir / f"loss_{loss_prob}" / algorithm
+        if args.from_logs:
+            result = analyse_saved_run(algorithm, loss_prob, run_dir)
+            ok = ok and bool(result.summary["success"]) and result.file_ok
+            results.append(result)
+            continue
+        assert source is not None
         shutil.rmtree(run_dir, ignore_errors=True)   # old logs would mix with the new run
         run_dir.mkdir(parents=True)
         config = run_dir / "config.txt"
@@ -399,16 +433,21 @@ def main(argv: list[str] | None = None) -> int:
     """Run the whole comparison; return 0 if every file arrived intact and every check passed.
 
     How it works:
-    1. Parse options; create the output folder and the test file.
+    1. Parse options; create the output folder and the test file (not with ``--from-logs``,
+       which only reads logs that already exist).
     2. Compare both algorithms at every loss level.
     3. Save every number to ``summary.json`` in the output folder.
     """
     args = parse_arguments(argv)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    source = args.output_dir / "compare_input.bin"
-    source_hash = make_test_file(source, args.size_bytes)
-    print(f"Test file: {source} ({args.size_bytes} bytes), segment {args.segment_bytes} B, "
-          f"window {args.window}, delay {args.delay_ms} ms, timeout {args.timeout} s, seed {args.seed}")
+    source, source_hash = None, ""
+    if args.from_logs:
+        print(f"Reading saved logs from {args.output_dir}/loss_<p>/<algorithm>/ (no transfer)")
+    else:
+        source = args.output_dir / "compare_input.bin"
+        source_hash = make_test_file(source, args.size_bytes)
+        print(f"Test file: {source} ({args.size_bytes} bytes), segment {args.segment_bytes} B, "
+              f"window {args.window}, delay {args.delay_ms} ms, timeout {args.timeout} s, seed {args.seed}")
     all_ok, report = True, []
     for loss_prob in args.loss:
         results, ok = compare_loss_level(loss_prob, source, source_hash, args)

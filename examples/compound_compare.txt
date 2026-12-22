@@ -1,4 +1,7 @@
-message:"./input.txt"
+# CUBIC vs Compound recording run. Identical to cubic_compare.txt except for cc.
+# large.txt is 105,000 bytes (input.txt repeated 14 times): 1050 segments of 100 bytes,
+# enough round trips for many window changes. Loss 0.5% so fast retransmit shows (D-41).
+message:"./large.txt"
 maximum_msg_size:100
 window_size:64
 timeout:0.3

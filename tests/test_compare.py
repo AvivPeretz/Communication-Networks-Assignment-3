@@ -2,9 +2,15 @@
 ``compare.py`` (the full comparison itself is run with ``python compare.py``).
 """
 
+import contextlib
+import io
+import json
 import random
+import tempfile
 import unittest
+from pathlib import Path
 
+import compare
 from compare import RunResult, analyse, same_seed_check, time_weighted_mean
 from tests.harness import quick_config, run_transfer
 
@@ -83,6 +89,56 @@ class CompareHelpersTest(unittest.TestCase):
         self.assertEqual(result.loss_decisions, {1: False, 2: True})
         other = RunResult("compound", 0.02, {}, True, loss_decisions={1: False, 2: False})
         self.assertEqual(same_seed_check(result, other), (False, 2))
+
+
+class FromLogsTest(unittest.TestCase):
+    """``compare.py --from-logs`` rebuilds the numbers from saved logs, without a transfer (D-40)."""
+
+    def save_run(self, folder: Path, cc: str, data: bytes) -> None:
+        """Run one short transfer and save it in the layout compare.py reads.
+
+        How it works:
+        1. Transfer ``data`` with the given algorithm (seed 5, 5% loss).
+        2. Write the client's events as JSON Lines to ``loss_0.05/<cc>/client.jsonl`` and
+           the received file to ``loss_0.05/<cc>/received/``.
+        """
+        run = run_transfer(data, quick_config(cc=cc, seed=5, loss_prob=0.05, window_size=16),
+                           quick_config())
+        run_dir = folder / "loss_0.05" / cc
+        (run_dir / "received").mkdir(parents=True)
+        lines = [json.dumps(event) for event in run.client_events]
+        (run_dir / "client.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (run_dir / "received" / "input.bin").write_bytes(run.received)
+
+    def test_rebuilds_numbers_from_saved_logs(self) -> None:
+        """Saved logs of both algorithms -> exit code 0 and summary.json with both runs.
+
+        How it works:
+        1. Save a CUBIC and a Compound run.
+        2. ``main(["--from-logs", ...])`` must not transfer anything, must find both files
+           intact, pass the same-seed check, and write summary.json.
+        3. Corrupt one received file: the same call must now report failure (exit code 1).
+
+        Syntax: ``contextlib.redirect_stdout`` sends the printed table into a buffer, so
+        the test output stays clean.
+        """
+        data = random.Random(4).randbytes(6000)
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            for cc in ("cubic", "compound"):
+                self.save_run(folder, cc, data)
+            argv = ["--from-logs", "--loss", "0.05", "--output-dir", str(folder)]
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                code = compare.main(argv)
+            self.assertEqual(code, 0, printed.getvalue())
+            self.assertIn("PASS", printed.getvalue())
+            self.assertFalse((folder / "compare_input.bin").exists())
+            summary = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual([entry["algorithm"] for entry in summary], ["cubic", "compound"])
+            self.assertTrue(all(entry["file_ok"] for entry in summary))
+            (folder / "loss_0.05" / "cubic" / "received" / "input.bin").write_bytes(b"corrupted")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(compare.main(argv), 1)
 
 
 if __name__ == "__main__":
