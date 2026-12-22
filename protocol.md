@@ -140,7 +140,63 @@ retries until the server is free.
 
 ## 3. The rules
 
-*(Filled in at milestones 3 to 6.)*
+### 3.1 Segmentation
+
+- The file is read as **bytes** and split by bytes, never by characters, so Hebrew text and
+  binary files arrive unchanged.
+- A segment is cut **when it is first sent** (D-18): segment N gets the size limit in force
+  for N (section 3.6), and the last segment may be shorter. A retransmission resends the
+  same bytes.
+- Example (section 7): 80 bytes at a limit of 20 give M0, M1, M2, M3 of 20 bytes each.
+
+### 3.2 ACK meaning
+
+- Every DATA-ACK carries `ack` = the **highest contiguous segment received**. Segments
+  0..ack have all arrived. Before segment 0 arrives the value is **-1**.
+- The server sends a DATA-ACK **immediately for every DATA**, including duplicates and
+  out-of-order segments (D-20).
+- A segment that arrives after a hole is **buffered**. The ACK stays below the hole until
+  the missing segment arrives, then jumps over everything buffered (M0, M2 → ACK 0, ACK 0;
+  then M1 → ACK 2).
+- The client classifies each DATA-ACK (D-21):
+
+| Case | Condition | Client action |
+|---|---|---|
+| new | `ack ≥ send_base` | segments send_base..ack are acknowledged; `send_base = ack + 1`; the window slides |
+| duplicate | `ack = send_base − 1` | counted; three in a row trigger fast retransmit (section 3.5) |
+| old | `ack < send_base − 1` | a late ACK already superseded: ignored |
+| invalid | `ack ≥ next_seq` | acknowledges a segment never sent: ignored |
+
+### 3.3 Windows
+
+- `in_flight = next_seq − send_base`: segments sent and not yet acknowledged.
+- `allowed = max(1, min(window_size, rwnd, floor(cwnd)))` (D-13; `cwnd` from milestone 5).
+- **New** data may be sent only while `in_flight < allowed` (D-19). After a window
+  reduction, `in_flight` may be above `allowed`. Then no new segment is sent until ACKs
+  bring it below again. Retransmissions are not new data and are always allowed.
+- `rwnd` is the server's receive window, a constant 64 segments, sent in SYN-ACK and every
+  DATA-ACK. The server stores out-of-order segments only within `ack+1 .. ack+64` and logs
+  anything beyond it as `outside_window` (a correct client never sends one).
+
+### 3.4 Timer and retransmission
+
+*(Filled in at milestone 4.)*
+
+### 3.5 Loss detection
+
+*(Filled in at milestone 4.)*
+
+### 3.6 Dynamic message size
+
+*(Filled in at milestone 4.)*
+
+### 3.7 Network emulation
+
+*(Filled in at milestone 4.)*
+
+### 3.8 Congestion control
+
+*(Filled in at milestones 5 and 6.)*
 
 ---
 
@@ -421,3 +477,76 @@ python -m unittest discover -s tests -t . -v
 - **Effect:** `client.py`, `_send_control`; `server.py`, `_send`.
 - **Checked by:** `tests/test_connection.py` (control loss through the proxy); milestone 4
   emulation tests.
+
+### D-13: The sending limit is min(window_size, rwnd, cwnd); rwnd is a fixed 64
+- **Milestone:** 3
+- **Question:** The assignment has a `window_size` in the input file, an `rwnd` "limited to
+  64 packets" (section 12), and a congestion window. How do they combine?
+- **Options:** use only window_size; use only the congestion window; the minimum of all.
+- **Decision:** `allowed = max(1, min(window_size, rwnd, floor(cwnd)))`. `window_size` is
+  the client's own sliding window. `rwnd` is the server's receive window: a constant 64,
+  sent in every SYN-ACK and DATA-ACK. `cwnd` is the congestion window (from milestone 5).
+  Since rwnd = 64, a `window_size` above 64 is rejected by the configuration.
+- **Why:** section 12 writes `wnd = min(cwnd + dwnd, rwnd)`, and section 8 makes window_size
+  the number of messages that may be sent. Taking the minimum respects all three. A
+  constant rwnd is enough because the server buffers every in-window segment in memory.
+- **Effect:** `client.py`, `allowed_window`; `server.py` (`RECEIVE_WINDOW_SEGMENTS`).
+- **Checked by:** `tests/test_transfer.py`, `test_new_data_respects_the_window`.
+
+### D-18: A segment is cut at its first transmission
+- **Milestone:** 3
+- **Question:** When is the file split into segments?
+- **Options:** all at once before sending; one segment at a time, when it is first sent.
+- **Decision:** lazily. `_cut_next_segment` takes `limit_for(next_seq)` bytes starting at
+  `next_offset`, only when a new segment may be sent. The bytes of a segment never change
+  after that.
+- **Why:** with dynamic message size the allowed size changes during the transfer, so
+  splitting in advance would use a stale limit (CLAUDE.md, requirement 5).
+- **Effect:** `client.py`, `_send_new_segments`, `_cut_next_segment`.
+- **Checked by:** `tests/test_transfer.py` (M0..M3, short last segment); milestone 4 dynamic size test.
+
+### D-19: New data only while in_flight < allowed; in_flight counts every unacknowledged segment
+- **Milestone:** 3
+- **Question:** How is "the window" enforced, and what counts as in flight?
+- **Options:** count only segments believed to be in the network; count every segment
+  between send_base and next_seq.
+- **Decision:** `in_flight = next_seq − send_base`, including segments that may have been
+  lost (the sender cannot know). A new segment is cut and sent only while
+  `in_flight < allowed`. Every DATA log event records `in_flight` (after the send) and
+  `allowed_window`, so for every `reason: "new"` event `in_flight ≤ allowed_window` holds,
+  which a log reader can check.
+- **Why:** this is the standard sliding-window rule and the one CLAUDE.md requirement 14
+  states. It also covers a window that shrank: nothing new is sent until in_flight drops.
+- **Effect:** `client.py`, `in_flight`, `allowed_window`, `_send_new_segments`, `_transmit`.
+- **Checked by:** `tests/test_transfer.py`, `test_new_data_respects_the_window`,
+  `test_tiny_size_and_window` (window 1: in_flight is always 1).
+
+### D-20: The receiver acknowledges every DATA, buffers out-of-order data, rejects oversize
+- **Milestone:** 3
+- **Question:** What does the server do with in-order, out-of-order, duplicate and too-large
+  segments?
+- **Options:** discard out-of-order segments (Go-Back-N); buffer them (Selective Repeat
+  style); ACK only new data.
+- **Decision:** buffer every segment within `ack+1 .. ack+64`; deliver contiguous runs; send
+  a cumulative DATA-ACK for **every** DATA at once (duplicates and out-of-order included).
+  A payload above the limit of its sequence number is not stored (`DATA_REJECTED`), but is
+  still answered.
+- **Why:** section 8 requires storing M2 while M1 is missing and acknowledging immediately.
+  Acknowledging duplicates and out-of-order segments produces the duplicate ACKs that fast
+  retransmit needs.
+- **Effect:** `server.py`, `_handle_data`, `_deliver_in_order`.
+- **Checked by:** `tests/test_receiver.py` (M0, M2, M2, M1, M0 → ACKs 0, 0, 0, 2, 2; ACK -1
+  before M0; oversize rejected).
+
+### D-21: Classification of DATA-ACKs at the client
+- **Milestone:** 3
+- **Question:** Section 8 asks to handle a duplicate ACK and an old ACK. What exactly are they?
+- **Options:** see section 3.2.
+- **Decision:** new if `ack ≥ send_base`, duplicate if `ack = send_base − 1`, old if smaller,
+  invalid if `ack ≥ next_seq`. Each is logged as `ACK_RECEIVED` with `kind`. Old and
+  invalid ACKs change nothing.
+- **Why:** with cumulative ACKs, a value of `send_base − 1` means "the server received
+  something, but still misses send_base": that is a duplicate. Anything below it was already
+  overtaken by a newer ACK.
+- **Effect:** `client.py`, `_handle_data_ack`.
+- **Checked by:** `tests/test_transfer.py`; milestone 4 fast retransmit tests count duplicate ACKs.

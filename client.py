@@ -62,6 +62,24 @@ class TransferResult:
     counters: dict[str, int] = field(default_factory=dict)
 
 
+@dataclass
+class Segment:
+    """One segment that has been cut from the file and sent at least once.
+
+    How it works:
+    1. ``payload`` is fixed when the segment is first sent; a retransmission resends the
+       same bytes, so the segment never changes size (D-11).
+    2. ``transmissions`` counts how many times it was handed to the network.
+    3. ``first_sent`` and ``last_sent`` are monotonic clock times (time.monotonic()) of
+       the first and the latest transmission, used for RTT samples and the timer.
+    """
+
+    payload: bytes
+    transmissions: int = 0
+    first_sent: float = 0.0
+    last_sent: float = 0.0
+
+
 class ReliableClient:
     """Sends one file to the server over the reliable protocol."""
 
@@ -89,6 +107,18 @@ class ReliableClient:
         self.schedule: SizeSchedule | None = None
         self.rwnd = 0
         self.established = False
+
+        # Sliding window state (Go-Back-N style numbering with selective buffering at the
+        # server): segments send_base .. next_seq-1 are "in flight" (sent, not yet acked).
+        self.segments: dict[int, Segment] = {}
+        self.send_base = 0      # oldest unacknowledged segment
+        self.next_seq = 0       # number the next new segment will get
+        self.next_offset = 0    # first file byte not yet cut into a segment
+        self.duplicate_acks = 0  # consecutive duplicate ACKs for send_base - 1
+        self.counters: dict[str, int] = {
+            "data_transmissions": 0, "new_segments": 0, "retransmissions": 0,
+            "acks_new": 0, "acks_duplicate": 0, "acks_old": 0}
+        self.result.counters = self.counters
 
     # ------------------------------------------------------------------ top level
     def run(self) -> TransferResult:
@@ -224,14 +254,191 @@ class ReliableClient:
 
     # ------------------------------------------------------------------ data
     def _transfer_data(self) -> bool:
-        """Send the file. Milestone 2: only the empty file (no segments) is supported.
+        """Send every segment of the file under the sliding window until all are acknowledged.
 
         How it works:
-        1. An empty file has no segments, so the transfer is already complete.
+        1. Send new segments while the window allows it.
+        2. Wait for a DATA-ACK (never longer than one timeout) and process it: a new ACK
+           slides the window forward, which allows new segments in the next round.
+        3. Stop when the whole file has been cut and every segment is acknowledged.
         """
-        if self.data:
-            raise NotImplementedError("data transfer arrives in milestone 3")
+        while not self._all_acknowledged():
+            self._send_new_segments()
+            packet = self._receive(self.config.timeout)
+            if packet is not None:
+                self._handle_packet_during_transfer(packet)
+        self.result.total_segments = self.next_seq
         return True
+
+    def _all_acknowledged(self) -> bool:
+        """Return True when the whole file is cut into segments and every one is acknowledged.
+
+        How it works:
+        1. ``next_offset == len(data)``: no byte is left to cut.
+        2. ``send_base == next_seq``: nothing is in flight.
+        """
+        return self.next_offset >= len(self.data) and self.send_base == self.next_seq
+
+    def in_flight(self) -> int:
+        """Return how many segments are sent and not yet acknowledged.
+
+        How it works:
+        1. Segments send_base .. next_seq-1 are in flight (some may be lost; the sender
+           cannot know which, so it counts them all).
+        """
+        return self.next_seq - self.send_base
+
+    def allowed_window(self) -> int:
+        """Return how many segments may be in flight: min(window_size, rwnd), at least 1.
+
+        How it works:
+        1. ``window_size`` is the client's sliding window from the configuration.
+        2. ``rwnd`` is the server's receive window from the SYN-ACK / DATA-ACK (D-13).
+        """
+        return max(1, min(self.config.window_size, self.rwnd))
+
+    def _send_new_segments(self) -> None:
+        """Cut and send new segments while fewer than ``allowed_window()`` are in flight.
+
+        How it works:
+        1. New data is allowed only while in_flight < allowed window (CLAUDE.md rule 14).
+           When the window shrinks, in-flight segments may exceed it; then nothing new
+           is sent until ACKs bring the count back below the window.
+        2. Each new segment is cut now, at its first transmission (D-18).
+        """
+        while self.next_offset < len(self.data) and self.in_flight() < self.allowed_window():
+            seq = self._cut_next_segment()
+            self.counters["new_segments"] += 1
+            self._transmit(seq, reason="new")
+
+    def _cut_next_segment(self) -> int:
+        """Cut the next segment from the file and return its sequence number.
+
+        How it works:
+        1. The size limit is the one in force for this sequence number (``SizeSchedule``),
+           so a smaller limit announced by the server is respected from its first segment on.
+        2. Slice the file bytes (never characters): ``data[a:b]`` copies bytes a..b-1.
+        3. The last segment may be shorter than the limit.
+        """
+        assert self.schedule is not None
+        seq = self.next_seq
+        limit = self.schedule.limit_for(seq)
+        payload = self.data[self.next_offset:self.next_offset + limit]
+        self.segments[seq] = Segment(payload=payload)
+        self.next_offset += len(payload)
+        self.next_seq += 1
+        return seq
+
+    def _transmit(self, seq: int, reason: str) -> None:
+        """Send (or resend) segment ``seq`` and log it.
+
+        How it works:
+        1. Count the transmission and remember when it happened.
+        2. Encode a DATA packet and send it.
+        3. Log DATA_SENT with the fields the dashboard needs to check the window:
+           seq, attempt, size, segments in flight and the allowed window.
+        """
+        segment = self.segments[seq]
+        now = time.monotonic()
+        segment.transmissions += 1
+        segment.last_sent = now
+        if segment.transmissions == 1:
+            segment.first_sent = now
+        self.counters["data_transmissions"] += 1
+        self.sock.sendto(pk.encode(pk.make_data(seq, segment.payload)), self.server_address)
+        self.logger.log("DATA_SENT", seq=seq, attempt=segment.transmissions, size=len(segment.payload),
+                        reason=reason, in_flight=self.in_flight(), allowed_window=self.allowed_window())
+
+    def _handle_packet_during_transfer(self, packet: pk.Packet) -> None:
+        """Process one packet received while DATA is being sent.
+
+        How it works:
+        1. DATA-ACK: the main case.
+        2. SYN-ACK: a late copy (our SYN was resent); answer ACK again so the server is sure
+           to be established, then ignore it.
+        3. Anything else is unexpected and only logged.
+        """
+        if packet.type == pk.DATA_ACK:
+            self._handle_data_ack(packet)
+        elif packet.type == pk.SYN_ACK:
+            self.logger.log("DUPLICATE_SYN_ACK", action="resend ACK")
+            self._send_control(pk.make_ack(), attempt=1)
+        else:
+            self.logger.log("IGNORED_PACKET", type=packet.type, during="data transfer")
+
+    def _handle_data_ack(self, packet: pk.Packet) -> None:
+        """Process a cumulative DATA-ACK: new, duplicate, old or invalid.
+
+        How it works:
+        1. Update rwnd and learn any new size announcement carried by the ACK.
+        2. ``ack`` is the highest contiguous segment the server holds (cumulative ACK).
+        3. ack >= send_base: NEW, it acknowledges segments send_base..ack; slide the window.
+        4. ack == send_base - 1: DUPLICATE, the server got something but still misses
+           send_base (a hole). Counted, because three in a row signal loss (milestone 4).
+        5. ack < send_base - 1: OLD, a delayed ACK already superseded; ignore it.
+        6. ack >= next_seq would acknowledge a segment never sent: invalid, ignore it.
+        """
+        self.rwnd = packet.get("rwnd")
+        self._learn_size_announcement(packet)
+        ack = packet.ack
+        if ack >= self.next_seq:
+            self.logger.log("ACK_RECEIVED", ack=ack, kind="invalid", send_base=self.send_base,
+                            next_seq=self.next_seq)
+            return
+        if ack >= self.send_base:
+            self._handle_new_ack(ack)
+        elif ack == self.send_base - 1:
+            self.counters["acks_duplicate"] += 1
+            self.duplicate_acks += 1
+            self.logger.log("ACK_RECEIVED", ack=ack, kind="duplicate", duplicate_count=self.duplicate_acks,
+                            send_base=self.send_base, in_flight=self.in_flight())
+        else:
+            self.counters["acks_old"] += 1
+            self.logger.log("ACK_RECEIVED", ack=ack, kind="old", send_base=self.send_base)
+
+    def _handle_new_ack(self, ack: int) -> None:
+        """Slide the window forward after an ACK that acknowledges new segments.
+
+        How it works:
+        1. Segments send_base..ack are now acknowledged: forget them.
+        2. send_base becomes ack + 1, the oldest segment still unacknowledged.
+        3. The duplicate ACK counter restarts, since the hole (if any) has moved.
+
+        Syntax: ``range(a, b)`` yields a, a+1, ..., b-1; ``dict.pop(key, None)`` removes a
+        key without failing if it is missing.
+        """
+        newly_acked = ack - self.send_base + 1
+        for seq in range(self.send_base, ack + 1):
+            self.segments.pop(seq, None)
+        self.send_base = ack + 1
+        self.duplicate_acks = 0
+        self.counters["acks_new"] += 1
+        self.logger.log("ACK_RECEIVED", ack=ack, kind="new", newly_acked=newly_acked,
+                        send_base=self.send_base, in_flight=self.in_flight())
+
+    def _learn_size_announcement(self, packet: pk.Packet) -> None:
+        """Record a new ``(limit_from_seq, max_msg_size)`` announcement from a DATA-ACK.
+
+        How it works:
+        1. Most ACKs repeat the newest announcement; ``announce`` then returns False.
+        2. A new one is logged as MSG_SIZE_UPDATE. It must start at a segment we have not
+           cut yet (D-12 guarantees it); if not, log a protocol error, because a segment
+           already cut would be governed by a rule it was not cut with.
+        """
+        assert self.schedule is not None
+        from_seq, limit = packet.get("limit_from_seq"), packet.get("max_msg_size")
+        _, old_limit = self.schedule.latest()
+        try:
+            changed = self.schedule.announce(from_seq, limit)
+        except ValueError as error:
+            self.logger.log("PROTOCOL_ERROR", reason=str(error))
+            return
+        if changed:
+            self.logger.log("MSG_SIZE_UPDATE", console=True, old_limit=old_limit, new_limit=limit,
+                            from_seq=from_seq, next_seq=self.next_seq, ack=packet.ack)
+            if from_seq < self.next_seq:
+                self.logger.log("PROTOCOL_ERROR", reason="size announcement starts at a segment already cut",
+                                from_seq=from_seq, next_seq=self.next_seq)
 
     # ------------------------------------------------------------------ closing
     def _close_connection(self) -> bool:
