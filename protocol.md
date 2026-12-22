@@ -277,6 +277,30 @@ When an epoch starts (D-31): if `Wmax > cwnd`, then `W_origin = Wmax` and
 `K = cbrt(Wmax·(1 − β)/C)`. Otherwise (no congestion event yet, or already above Wmax),
 `W_origin = cwnd` and `K = 0`. In both cases `W(0) = cwnd`, so the window never jumps.
 
+#### Compound TCP (section 12, bonus)
+
+The window is `wnd = cwnd + dwnd`, and the client uses `min(wnd, rwnd = 64, window_size)`.
+`RTT` is the latest valid sample (Karn's rule, D-28). `BaseRTT` is the smallest sample so far.
+
+| Event | `cwnd` (loss-based, Reno) | `dwnd` (delay-based) |
+|---|---|---|
+| new ACK, slow start | `cwnd = min(cwnd + newly_acked, ssthresh)` | unchanged |
+| new ACK, congestion avoidance | `cwnd += newly_acked / wnd` (about +1 per RTT) | once per RTT, see below |
+| loss (3 duplicate ACKs) | `cwnd = cwnd·(1 − β)`, `ssthresh = cwnd` | `dwnd = max(wnd·(1 − β) − cwnd_new, 0)` |
+| timeout | `cwnd = 1`, `ssthresh = wnd·(1 − β)` | `dwnd = 0` |
+
+The once-per-RTT step:
+
+```text
+diff = (wnd/BaseRTT − wnd/RTT) · BaseRTT        (segments waiting in queues)
+diff <  γ:  dwnd = dwnd + max(α·wnd^k − 1, 0)
+diff >= γ:  dwnd = max(dwnd − ζ·diff, 0)
+```
+
+The constants are `α = 0.5`, `k = 0.75`, `β = 0.5`, `ζ = 1`, `γ = 5` segments (D-33).
+Each step is logged as `DWND_UPDATE`, and each window change as `CWND_CHANGE` with
+`cwnd`, `dwnd`, `rtt_ms`, `base_rtt_ms` and `diff`.
+
 ---
 
 ## 4. Log format
@@ -821,3 +845,49 @@ python -m unittest discover -s tests -t . -v
   `_handle_new_ack`, `_handle_duplicate_ack`, `_handle_timeout`.
 - **Checked by:** `tests/test_cubic.py`, `test_log_shows_all_phases`; `tests/test_reliability.py`
   (one LOSS_DETECTED for two losses in one window).
+
+### D-33: Compound TCP constants (α, k, β, ζ, γ)
+- **Milestone:** 6
+- **Question:** Section 12 requires a `diff` threshold and an increase and decrease of
+  `dwnd`, but gives no values. The literature (Tan et al. 2006, and the Windows
+  implementation) uses α = 1/8, k = 0.75, β = 0.5, ζ = 1, γ = 30.
+- **Options:** literature values; values adapted to this emulated network.
+- **Decision:** α = 0.5, k = 0.75, β = 0.5, ζ = 1, **γ = 5 segments**.
+- **Why:**
+  - γ: RTT stays between about 40 and 60 ms and wnd ≤ 64, so
+    `diff = wnd·(1 − BaseRTT/RTT)` cannot exceed about 21 and would never reach 30
+    (CLAUDE.md rule 25). With 5, measured at 0.5% loss over 1000 segments, `diff` ranged
+    from 0 to 8.4 and the delay-based step ran 38 increases and 13 decreases.
+  - α: with α = 1/8 the increase `α·wnd^0.75 − 1` is zero for every wnd below 16, so `dwnd`
+    would almost never grow at the small windows of this assignment. With α = 0.5 it is
+    positive from wnd ≥ 3.
+  - k, β, ζ: kept from the literature.
+- **Effect:** `rdt/congestion/compound.py`, the `CTCP_*` constants.
+- **Checked by:** `tests/test_compound.py`, `test_dwnd_grows_shrinks_and_resets` (a real
+  transfer whose log has both `dwnd_increase` and `dwnd_decrease`, and dwnd = 0 after the
+  timeout); the tuning run above.
+
+### D-34: Compound details: Reno cwnd, dwnd once per RTT and only in avoidance
+- **Milestone:** 6
+- **Question:** How does the loss-based part grow, how often does dwnd change, and what
+  happens to dwnd in slow start and on loss?
+- **Options:** dwnd on every ACK, or once per RTT. dwnd also in slow start, or only in
+  avoidance. On loss, reset dwnd, or halve the total window.
+- **Decision:**
+  - `cwnd` is Reno: slow start +1 per ACKed segment, then `+newly_acked/wnd`. Dividing
+    by the total window is the literature's choice: together the two parts grow by
+    about one segment per RTT plus the dwnd step.
+  - The dwnd step runs on the first new ACK at least one RTT (latest sample) after the
+    previous step, and only in congestion avoidance. In slow start cwnd already doubles
+    each RTT.
+  - Loss halves the total window (cwnd halved, dwnd takes the rest of the half). A timeout
+    sets cwnd = 1 and dwnd = 0, and restarts the once-per-RTT clock (section 12: "reset
+    dwnd … return temporarily to more conservative behavior").
+  - RTT samples come from the client under Karn's rule. BaseRTT is never reset during a
+    transfer (a transfer here lasts seconds, so no route change is expected).
+- **Why:** this follows the Compound TCP paper. One step per RTT means `diff` is measured
+  for a window that was actually in flight, instead of reacting many times to one queue.
+- **Effect:** `rdt/congestion/compound.py`: `on_ack`, `_round_trip_passed`, `_update_dwnd`,
+  `on_loss`, `on_timeout`.
+- **Checked by:** `tests/test_compound.py`: `test_dwnd_once_per_rtt`,
+  `test_dwnd_frozen_in_slow_start`, `test_loss_halves_both`, `test_timeout_resets_dwnd`.

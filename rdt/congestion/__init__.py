@@ -10,10 +10,11 @@ client never contains algorithm-specific branches:
 from __future__ import annotations
 
 from rdt.congestion.base import CongestionControl
+from rdt.congestion.compound import Compound
 from rdt.congestion.cubic import Cubic
 from rdt.logger import EventLogger
 
-ALGORITHMS: dict[str, type[CongestionControl]] = {"cubic": Cubic}
+ALGORITHMS: dict[str, type[CongestionControl]] = {"cubic": Cubic, "compound": Compound}
 
 
 def create(name: str, logger: EventLogger | None, max_window: float) -> CongestionControl:
