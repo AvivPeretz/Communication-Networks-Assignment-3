@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
 import select
 import socket
 import sys
@@ -26,8 +27,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from rdt import congestion
 from rdt import packet as pk
-from rdt.config import Config, ConfigError, describe, load_config, prompt_config, validate_for_client
+from rdt.config import RECEIVE_WINDOW_SEGMENTS, Config, ConfigError, describe, load_config, prompt_config, validate_for_client
 from rdt.emulation import NetworkEmulator
 from rdt.logger import EventLogger, default_log_path
 from rdt.size_schedule import SizeSchedule
@@ -137,6 +139,10 @@ class ReliableClient:
         # Sender-side emulation of loss and delay for DATA packets (section 11.1).
         self.emulator = NetworkEmulator(config.loss_prob, config.delay_ms, config.seed,
                                         config.drop_segments)
+
+        # Congestion control, chosen by the "cc" key. The client only uses the shared
+        # interface (window, on_ack, on_loss, on_timeout), never the algorithm's name.
+        self.cc = congestion.create(config.cc, logger, max_window=RECEIVE_WINDOW_SEGMENTS)
 
         self.counters: dict[str, int] = {
             "data_transmissions": 0, "new_segments": 0, "retransmissions": 0,
@@ -291,6 +297,7 @@ class ReliableClient:
         4. Process the packet (a DATA-ACK slides the window), then check the timer.
         5. Stop when everything is acknowledged, or after too many timeouts in a row.
         """
+        self.logger.log("CWND_INIT", algorithm=self.cc.name, window=self.cc.window(), **self.cc.state())
         while not self._all_acknowledged():
             if self.consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS:
                 return self._fail(f"{MAX_CONSECUTIVE_TIMEOUTS} consecutive timeouts without progress")
@@ -359,13 +366,17 @@ class ReliableClient:
         return self.next_seq - self.send_base
 
     def allowed_window(self) -> int:
-        """Return how many segments may be in flight: min(window_size, rwnd), at least 1.
+        """Return how many segments may be in flight: min(window_size, rwnd, cwnd), at least 1.
 
         How it works:
         1. ``window_size`` is the client's sliding window from the configuration.
         2. ``rwnd`` is the server's receive window from the SYN-ACK / DATA-ACK (D-13).
+        3. The congestion window is a float; it is rounded DOWN only here, when deciding
+           how many whole segments may be in flight (D-30). The result is never below 1.
+
+        Syntax: ``math.floor(x)`` is the largest whole number <= x.
         """
-        return max(1, min(self.config.window_size, self.rwnd))
+        return max(1, min(self.config.window_size, self.rwnd, math.floor(self.cc.window())))
 
     def _send_new_segments(self) -> None:
         """Cut and send new segments while fewer than ``allowed_window()`` are in flight.
@@ -480,7 +491,8 @@ class ReliableClient:
         3. Enter loss recovery up to the highest segment sent so far: duplicate ACKs from the
            old window will not start a second reduction, and each partial ACK retransmits the
            next hole at once instead of waiting for another timeout (D-26).
-        4. The retransmission restarts the timer (inside ``_transmit``).
+        4. Tell congestion control (a timeout is the strongest congestion signal).
+        5. The retransmission restarts the timer (inside ``_transmit``).
         """
         seq = self.send_base
         self.consecutive_timeouts += 1
@@ -489,6 +501,7 @@ class ReliableClient:
                         in_flight=self.in_flight(), allowed_window=self.allowed_window())
         self.duplicate_acks = 0
         self.recovery_point = self.next_seq - 1
+        self.cc.on_timeout(seq, time.monotonic())
         self._retransmit(seq, "timeout")
 
     def _handle_packet_during_transfer(self, packet: pk.Packet) -> None:
@@ -543,7 +556,8 @@ class ReliableClient:
            missing. Three in a row are taken as loss of send_base: "packet loss" as opposed
            to "timeout" in the assignment's terms (D-27).
         2. Outside recovery: log LOSS_DETECTED, start recovery up to the highest segment
-           sent, and retransmit send_base at once (fast retransmit), without waiting for the
+           sent, tell congestion control (one congestion event: the window shrinks), and
+           retransmit send_base at once (fast retransmit), without waiting for the
            timer. Recovery makes several losses in one window count as ONE event.
         3. Inside recovery (a loss in this window was already handled), do nothing more:
            partial ACKs and the timer take care of the remaining holes.
@@ -560,6 +574,7 @@ class ReliableClient:
             return
         self.counters["fast_retransmits"] += 1
         self.recovery_point = self.next_seq - 1
+        self.cc.on_loss(self.send_base, time.monotonic())
         self.logger.log("LOSS_DETECTED", console=True, seq=self.send_base, duplicate_acks=self.duplicate_acks,
                         recovery_point=self.recovery_point, in_flight=self.in_flight())
         self._retransmit(self.send_base, "fast_retransmit")
@@ -574,6 +589,7 @@ class ReliableClient:
            the later segments were sent; both would corrupt the RTT (D-28).
         2. Segments send_base..ack are acknowledged: forget them, send_base = ack + 1.
         3. Reset the duplicate ACK counter and the consecutive-timeout counter (progress).
+           Tell congestion control (it may grow the window).
         4. Loss recovery: if ack reaches the recovery point, recovery ends; otherwise this is
            a partial ACK, which means the next segment is also missing: retransmit it now.
         5. Move the timer to the new oldest unacknowledged segment (or stop it).
@@ -597,6 +613,7 @@ class ReliableClient:
         self.logger.log("ACK_RECEIVED", ack=ack, kind="new", newly_acked=newly_acked,
                         send_base=self.send_base, in_flight=self.in_flight(),
                         rtt_ms=None if rtt_sample is None else round(rtt_sample * SECONDS_TO_MS, 3))
+        self.cc.on_ack(newly_acked, ack, rtt_sample, now)
 
         if self.recovery_point is not None:
             if ack >= self.recovery_point:
@@ -671,7 +688,7 @@ class ReliableClient:
         """
         data_seconds = self.result.data_seconds
         throughput = (len(self.data) / data_seconds) if data_seconds > 0 else 0.0
-        self.logger.log("TRANSFER_END", console=True, success=self.result.success,
+        self.logger.log("TRANSFER_END", console=True, success=self.result.success, algorithm=self.config.cc,
                         failure_reason=self.result.failure_reason, file_bytes=len(self.data),
                         total_segments=self.result.total_segments, sha256=self.sha256,
                         server_hash_ok=self.result.server_hash_ok,

@@ -250,7 +250,32 @@ and Compound face the same network. `tx_index` (1, 2, 3, ... per DATA transmissi
 
 ### 3.8 Congestion control
 
-*(Filled in at milestones 5 and 6.)*
+The algorithm is chosen with `cc:cubic` or `cc:compound`. Both implement one interface
+(`rdt/congestion/base.py`): `window()`, `on_ack(newly_acked, ack, rtt, now)`,
+`on_loss(seq, now)` (three duplicate ACKs) and `on_timeout(seq, now)`. The client calls
+these and never asks which algorithm is running (D-32).
+
+- Windows are counted in segments and kept as **floats**. The client rounds down only in
+  `allowed = max(1, min(window_size, rwnd, floor(window())))` (D-30).
+- Both algorithms start with `cwnd = 2`, `ssthresh = 64` (section 11.2), and their window is
+  capped at 64 (the receive window).
+- `on_ack` is called for every **new** ACK (also partial ACKs during recovery),
+  `on_loss` once per congestion event, and `on_timeout` on every timeout.
+- Every change of the window is logged as `CWND_CHANGE` (section 4).
+
+#### CUBIC (section 11.2), constants C = 0.4, β = 0.7
+
+| Event | Update |
+|---|---|
+| new ACK, `cwnd < ssthresh` (slow start) | `cwnd = min(cwnd + newly_acked, ssthresh)` |
+| new ACK, congestion avoidance | `cwnd = W(t) = C·(t − K)³ + W_origin`, where `t` = seconds since the epoch began (a new epoch starts if none is running) |
+| loss (3 duplicate ACKs) | `Wmax = cwnd`; `cwnd = β·cwnd` (≥ 1); `ssthresh = cwnd` (≥ 2); new epoch now |
+| timeout | `Wmax = cwnd`; `ssthresh = β·cwnd` (≥ 2); `cwnd = 1`; no epoch until slow start ends |
+
+When an epoch starts (D-31): if `Wmax > cwnd`, then `W_origin = Wmax` and
+`K = cbrt((Wmax − cwnd)/C)`. After a loss, `cwnd = β·Wmax`, so this is exactly
+`K = cbrt(Wmax·(1 − β)/C)`. Otherwise (no congestion event yet, or already above Wmax),
+`W_origin = cwnd` and `K = 0`. In both cases `W(0) = cwnd`, so the window never jumps.
 
 ---
 
@@ -736,3 +761,63 @@ python -m unittest discover -s tests -t . -v
   around the FIN.
 - **Effect:** `client.py`, end of `_transfer_data`.
 - **Checked by:** code review (rare in practice; the event appears only when it happens).
+
+### D-30: Windows are floats, capped at 64, rounded down only by the client
+- **Milestone:** 5
+- **Question:** CUBIC's W(t) and Compound's increments are fractional. How is the window stored,
+  and how many segments does it allow?
+- **Options:** keep integer windows; keep floats and round when sending.
+- **Decision:** `cwnd` (and `dwnd`) are floats. The allowed number of segments in flight is
+  `max(1, min(window_size, rwnd, floor(window())))`. `cwnd` never goes below 1.0, and the
+  total window never goes above 64 (the receive window).
+- **Why:** rounding inside the algorithm would lose the small per-ACK growth of congestion
+  avoidance (CLAUDE.md rule 23). Above 64 the window could never be used, but CUBIC's
+  memory `Wmax` would remember an unreachable value and distort `K`.
+- **Effect:** `client.py`, `allowed_window`; `rdt/congestion/base.py`, `_cap`.
+- **Checked by:** `tests/test_cubic.py`, `test_window_never_below_one_or_above_cap`.
+
+### D-31: CUBIC edge cases and how W(t) drives cwnd
+- **Milestone:** 5
+- **Question:** Section 11.2 defines W(t) after a loss, but not (a) what happens when
+  congestion avoidance starts without any earlier loss (Wmax undefined), (b) how CUBIC
+  resumes after a timeout, (c) whether cwnd jumps to W(t) or approaches it.
+- **Options:** for (a), Wmax = ssthresh, or Wmax = 0 and K = 0. For (b), keep the old epoch,
+  or start a new one when slow start ends. For (c), cwnd = W(t), or cwnd grows by
+  (W(t) − cwnd)/cwnd per ACK as in Linux.
+- **Decision:**
+  - A new epoch starts at the first ACK in congestion avoidance (or at the loss itself).
+    If `Wmax > cwnd`, the plateau is Wmax and `K = cbrt((Wmax − cwnd)/C)`. Otherwise
+    (no loss yet) the plateau is the current cwnd and `K = 0`, so growth is convex from the
+    start. This is the rule Linux CUBIC uses.
+  - After a timeout: `Wmax = cwnd`, `ssthresh = β·cwnd`, `cwnd = 1`, epoch cleared. Slow start
+    climbs to ssthresh, then a new epoch starts there with `K = cbrt((Wmax − ssthresh)/C)`,
+    so the curve still aims at the window before the timeout.
+  - In congestion avoidance each new ACK sets `cwnd = W(t)` directly (W(t) is non-decreasing
+    in t, and W(0) = cwnd, so there is no jump).
+  - Not implemented (not in the assignment): the TCP-friendly region and fast convergence.
+- **Why:** these choices keep the assignment's formulas exact (after a loss, K is exactly
+  the given formula) and give a window that is continuous at every phase change. Setting
+  cwnd = W(t) directly is the simplest reading of "the target window is W(t)". The ACK clock
+  updates it many times per RTT anyway.
+- **Effect:** `rdt/congestion/cubic.py`, `start_epoch`, `on_ack`, `on_timeout`.
+- **Checked by:** `tests/test_cubic.py`: `test_avoidance_without_earlier_loss`,
+  `test_timeout`, `test_ack_follows_the_curve`, `test_w_of_t`.
+
+### D-32: One interface for congestion control; when the client calls it
+- **Milestone:** 5
+- **Question:** How do CUBIC and Compound plug into the client without algorithm-specific
+  code, and which events reach them?
+- **Options:** if/else on the algorithm name in the client; an abstract base class.
+- **Decision:** an abstract class `CongestionControl` with `window`, `on_ack`, `on_loss`,
+  `on_timeout` and `state`, created by `congestion.create(cc)`. The client calls `on_ack` for
+  every new ACK, partial ACKs during recovery included, with the RTT sample or None.
+  `on_loss` is called once per congestion event (the third duplicate ACK outside recovery),
+  and `on_timeout` on every timeout. Initial values for both: `cwnd = 2`, `ssthresh = 64`.
+  Reductions never set ssthresh below 2.
+- **Why:** CLAUDE.md asks for a small shared interface and no algorithm branches in the
+  client. Calling `on_loss` once per recovery is what makes several losses in one window a
+  single reduction.
+- **Effect:** `rdt/congestion/base.py`, `rdt/congestion/__init__.py`; `client.py`,
+  `_handle_new_ack`, `_handle_duplicate_ack`, `_handle_timeout`.
+- **Checked by:** `tests/test_cubic.py`, `test_log_shows_all_phases`; `tests/test_reliability.py`
+  (one LOSS_DETECTED for two losses in one window).
