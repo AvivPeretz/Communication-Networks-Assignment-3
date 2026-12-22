@@ -317,19 +317,117 @@ Both programs write **JSON Lines**: one JSON object per line, flushed immediatel
 Default location: `logs/client-<date>-<time>-<micros>.jsonl` and
 `logs/server-…jsonl`; `--log` chooses another file.
 
-*(The list of events is completed as each milestone adds events.)*
+### 4.1 Client events
+
+Every DATA event (`DATA_QUEUED`, `DROPPED`, `DATA_SENT`) carries `seq`, `attempt` (1 = first
+transmission), `size` (payload bytes), `reason` (`new`, `timeout`, `fast_retransmit`,
+`partial_ack`), `in_flight` (segments in flight including this one), `allowed_window`
+(`min(window_size, rwnd, floor(window))`) and `tx_index` (the n-th DATA transmission, the
+index of the emulator's random draws). A dashboard can check "did the client exceed the
+window" with `in_flight <= allowed_window`, which holds for new data. A retransmission may
+exceed it after a reduction (CLAUDE.md rule 14).
+
+| Event | When | Main fields |
+|---|---|---|
+| `CLIENT_START` | program start | server, file, file_bytes, sha256, config |
+| `HANDSHAKE_SYN_SENT` / `HANDSHAKE_TIMEOUT` | each SYN / no SYN-ACK in time | attempt |
+| `HANDSHAKE_SYN_ACK_RECEIVED` | SYN-ACK arrived | max_msg_size, limit_from_seq, rwnd, dynamic |
+| `HANDSHAKE_COMPLETE` | ACK sent, data may start | attempts |
+| `CWND_INIT` | start of the data phase | algorithm, window, cwnd, ssthresh (+ dwnd, rtt_ms, base_rtt_ms, diff for Compound) |
+| `DATA_QUEUED` | a DATA packet entered the delayed send queue (timer and RTT start here) | DATA fields + delay_ms |
+| `DROPPED` | the emulator dropped the packet; it never reaches the socket or the PCAP | DATA fields + draw, forced |
+| `DATA_SENT` | the packet left the queue and `sendto` was called: matches the PCAP frame | DATA fields + queued_ms |
+| `RETRANSMIT` | a segment is sent again | seq, attempt, reason |
+| `TIMER_SET` / `TIMER_STOPPED` | the single timer was (re)started for `send_base` / nothing in flight | seq, reason, expires_in_ms |
+| `TIMEOUT` | the timer expired | seq, consecutive |
+| `ACK_RECEIVED` | every DATA-ACK | ack, kind (`new`, `duplicate`, `old`, `invalid`), newly_acked, duplicate_count, rtt_ms (null under Karn's rule), send_base |
+| `LOSS_DETECTED` | third duplicate ACK: one congestion event | seq, duplicate_acks, recovery_point |
+| `LOSS_IN_RECOVERY` | three more duplicates inside the same recovery (not a new event) | seq, recovery_point |
+| `RECOVERY_END` | an ACK covered the recovery point | ack, recovery_point |
+| `MSG_SIZE_UPDATE` | a new size limit was learned | old_limit, new_limit, from_seq |
+| `CWND_CHANGE` | **every** change of the send window | algorithm, old, new, cause (`slow_start`, `congestion_avoidance`, `loss`, `timeout`, `dwnd_increase`, `dwnd_decrease`), ack or seq, phase, cwnd, ssthresh; CUBIC: w_max, k, t; Compound: dwnd, rtt_ms, base_rtt_ms, diff |
+| `CUBIC_EPOCH_START` | CUBIC starts a new W(t) curve | w_max, w_origin, k, cwnd |
+| `DWND_UPDATE` | Compound's once-per-RTT delay-based step | action, diff, gamma, old_dwnd, dwnd, cwnd, rtt_ms, base_rtt_ms |
+| `QUEUE_DISCARDED` | data phase ended with copies still queued (never sent) | count |
+| `CLOSE_FIN_SENT` / `CLOSE_TIMEOUT` / `CLOSE_FIN_ACK_RECEIVED` | closing exchange | attempt, ok, received_bytes |
+| `TRANSFER_END` | summary | success, algorithm, file_bytes, total_segments, sha256, server_hash_ok, handshake/data/total_seconds, throughput_bytes_per_second, data_transmissions, retransmissions (+ by reason), timeouts, fast_retransmits, dropped, acks_new/duplicate/old, rtt_samples |
+| `TRANSFER_FAILED`, `INVALID_PACKET`, `UNEXPECTED_PACKET`, `IGNORED_PACKET`, `DUPLICATE_SYN_ACK`, `PROTOCOL_ERROR` | errors and ignored packets | reason |
+
+### 4.2 Server events
+
+| Event | When | Main fields |
+|---|---|---|
+| `SERVER_START` / `SERVER_STOP` | program start / end | host, port, config, rwnd |
+| `HANDSHAKE_SYN_RECEIVED` | a new connection; SYN-ACK sent | client, client_window, client_timeout, file_name |
+| `DUPLICATE_SYN` | SYN for the current connection: SYN-ACK resent, nothing reset | state, ack |
+| `SYN_IGNORED` | SYN from another client while busy, or invalid | sender, reason |
+| `HANDSHAKE_COMPLETE` | by the final ACK, or by the first DATA/FIN if that ACK was lost | by |
+| `DUPLICATE_HANDSHAKE_ACK` | a repeated final ACK | state |
+| `DATA_RECEIVED` | every DATA, followed at once by its DATA-ACK | seq, size, kind (`in_order`, `out_of_order`, `duplicate`, `outside_window`), ack (the value sent), buffered |
+| `DATA_REJECTED` | DATA larger than the limit for its sequence number | seq, size, limit |
+| `MSG_SIZE_UPDATE` | dynamic size: a new limit announced | old_limit, new_limit, from_seq |
+| `FIN_RECEIVED` / `FIN_REJECTED` / `DUPLICATE_FIN` | closing | total_segments, sha256 |
+| `FILE_SAVED` | the file was written and hashed | path, bytes, sha256, hash_matches |
+| `TRANSFER_END` | summary | file_bytes, segments, hash_matches, size_limits, data_received, in_order, out_of_order, duplicate, rejected, acks_sent |
+| `CONNECTION_RELEASED` / `CONNECTION_ABORTED` | after the linger period / idle too long | client, state |
+| `INVALID_PACKET`, `UNEXPECTED_PACKET`, `SEND_ERROR` | errors | error, reason |
 
 ---
 
 ## 5. How to run
 
-*(Filled in as the programs are written.)*
+Python 3.11 or newer. The client and server need only the standard library. Run every
+command from the repository root.
 
-Tests:
+Server (its input file supplies `maximum_msg_size` and `dynamic message size`):
+
+```bash
+python server.py --config examples/section10.txt            # UDP port 5000 by default
+python server.py --config examples/no_loss.txt --once       # exit after one transfer
+python server.py                                            # ask for the values interactively
+```
+
+Client (in a second terminal):
+
+```bash
+python client.py --config examples/no_loss.txt
+python client.py --config examples/controlled_loss.txt      # forced drops -> retransmissions
+python client.py                                            # ask for the values interactively
+```
+
+Options for both: `--host`, `--port`, `--log <file>`, `--verbose` (print every event).
+The server also takes `--output-dir` (default `received/`) and `--once`. The client exits
+with 0 on success (file saved and hash verified by the server), 1 if the transfer failed,
+and 2 for an invalid configuration.
+
+Example input files in `examples/`:
+
+| File | Purpose |
+|---|---|
+| `section10.txt` | the exact example of section 10 (the defaults `loss_prob` 0.02 and `delay_ms` 50 apply) |
+| `no_loss.txt` | a correct run without loss (`loss_prob:0`) |
+| `controlled_loss.txt` | `drop_segments` forces losses of the first, middle and last segments, and one segment twice |
+| `small_window.txt` | Hebrew text, size 10, window 2 |
+| `dynamic_size.txt` | dynamic message size enabled |
+| `cubic_compare.txt`, `compound_compare.txt` | window 64 for a manual CUBIC or Compound run |
+
+Tests (about 1–2 minutes, standard library only):
 
 ```bash
 python -m unittest discover -s tests -t . -v
 ```
+
+Comparison of CUBIC and Compound (needs matplotlib for the graphs):
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt        # Windows: .venv\Scripts\pip ...
+.venv/bin/python compare.py                       # loss 0.02 and 0.005, 2 MB file, seed 7
+.venv/bin/python compare.py --loss 0.01 --size-bytes 500000 --seed 3
+```
+
+It prints the five metrics for each loss level, writes `results/window_loss_<p>.png` and
+`results/summary.json`, and keeps every log under `results/loss_<p>/<algorithm>/`.
 
 ---
 
@@ -891,3 +989,54 @@ python -m unittest discover -s tests -t . -v
   `on_loss`, `on_timeout`.
 - **Checked by:** `tests/test_compound.py`: `test_dwnd_once_per_rtt`,
   `test_dwnd_frozen_in_slow_start`, `test_loss_halves_both`, `test_timeout_resets_dwnd`.
+
+### D-35: Comparison setup
+- **Milestone:** 7
+- **Question:** Which file and conditions make the CUBIC and Compound comparison fair and
+  meaningful, and how is "same conditions" verified?
+- **Options:** a small text file at the section 10 values; a large file with window 64 at
+  two loss levels.
+- **Decision:**
+  - Conditions: a 2,000,000-byte pseudo-random file (fixed content seed), segments of
+    1000 bytes (2000 segments), `window_size:64`, `timeout:0.3`, `delay_ms:50`, `seed:7`.
+  - Loss levels: `loss_prob` 0.02 (the default) and 0.005.
+  - Process: each algorithm runs as real server and client processes on a free port.
+    Only `cc` differs between the two configs of one loss level.
+  - Same conditions: `compare.py` checks that every transmission index present in both
+    runs got the same loss decision.
+  - Output: metrics from the client's `TRANSFER_END`. The window series comes from
+    `CWND_INIT` and `CWND_CHANGE`. "Average window" is time-weighted over the data phase.
+- **Why:**
+  - The window: with window 4 the congestion window has no visible effect (rule 22).
+  - The two loss levels: at 2% loss timeouts dominate (rule 26), and 0.5% shows the
+    algorithms' normal behavior.
+  - The file: 2000 segments give hundreds of round trips. Binary content also checks
+    byte-exact transfer.
+  - The timeout: 0.3 s is a few RTTs (about 40–70 ms). The protocol has no adaptive RTO
+    (D-19), so a larger timeout would only stretch every timeout-recovered loss.
+- **Effect:** `compare.py`; `examples/cubic_compare.txt` and `examples/compound_compare.txt`
+  for manual runs.
+- **Checked by:** `python compare.py`, where all four files arrive intact and both same-seed
+  checks print PASS; `tests/test_compare.py`.
+
+### D-36: CUBIC without a TCP-friendly region regrows slowly at small windows (observed)
+- **Milestone:** 7
+- **Question:** In the comparison at 2% loss, CUBIC averaged about 4 segments and had 25
+  timeouts, against Compound's 14 segments and 1 timeout. Is this a bug?
+- **Options:** add Linux CUBIC's TCP-friendly region; keep the section 11.2 algorithm
+  and explain the result.
+- **Decision:** keep the section 11.2 algorithm (D-31). No TCP-friendly region.
+- **Why:**
+  - The log shows the expected mechanism, not a bug. W(t) grows with wall-clock time:
+    after a loss at Wmax = 3.6 (typical in that run), K = cbrt(3.6·0.3/0.4) ≈ 1.39 s, while one RTT is about 50 ms.
+    So CUBIC needs about 28 RTTs to return to Wmax. Reno (Compound's cwnd) adds one
+    segment per RTT, and dwnd adds more while queues are short.
+  - With windows of 2–4 segments, three duplicate ACKs are often impossible, so losses
+    end in timeouts (rule 26). Each timeout sets cwnd = 1, which keeps the window small.
+  - Real CUBIC adds the TCP-friendly region for exactly this short-RTT case. The
+    assignment does not ask for it, and CLAUDE.md forbids extra algorithms.
+  - At 0.5% loss both runs had 0 timeouts. Compound still finished in half the time
+    (6.6 s against 13.2 s), mainly through dwnd.
+- **Effect:** none in code. This explains the comparison results.
+- **Checked by:** `results/window_loss_0.02.png` and `results/loss_0.02/cubic/client.jsonl`
+  (42 `CUBIC_EPOCH_START` events; once Wmax fell to 2.4–3.8 segments, K was 1.0–1.4 s, that is 20–28 RTTs).

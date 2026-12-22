@@ -1,0 +1,9 @@
+message:"./input.txt"
+maximum_msg_size:100
+window_size:64
+timeout:0.3
+dynamic message size:False
+cc:compound
+loss_prob:0.005
+delay_ms:50
+seed:7
