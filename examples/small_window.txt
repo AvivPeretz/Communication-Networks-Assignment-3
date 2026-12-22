@@ -1,0 +1,10 @@
+# Small maximum message size and a small window, to check the logic step by step.
+message:"./hebrew.txt"
+maximum_msg_size:10
+window_size:2
+timeout:0.5
+dynamic message size:False
+cc:cubic
+loss_prob:0.02
+delay_ms:20
+seed:3

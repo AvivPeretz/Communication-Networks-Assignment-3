@@ -8,7 +8,9 @@ Responsibility:
 How it fits in the system:
     ``server.py`` is the receiver. The client reads its settings with ``rdt/config.py``,
     builds packets with ``rdt/packet.py``, follows the server's size announcements with
-    ``rdt/size_schedule.py`` and writes every event with ``rdt/logger.py``.
+    ``rdt/size_schedule.py``, passes every DATA transmission through the loss and delay
+    emulation of ``rdt/emulation.py`` and writes every event with ``rdt/logger.py``.
+    Reliability (timer, retransmission, fast retransmit) lives here.
 
 Run ``python client.py --help`` for the command line options.
 """
@@ -26,6 +28,7 @@ from pathlib import Path
 
 from rdt import packet as pk
 from rdt.config import Config, ConfigError, describe, load_config, prompt_config, validate_for_client
+from rdt.emulation import NetworkEmulator
 from rdt.logger import EventLogger, default_log_path
 from rdt.size_schedule import SizeSchedule
 
@@ -36,6 +39,13 @@ DEFAULT_LOG_DIR = Path("logs")
 # Retry limits for the control messages. Each attempt waits one timeout.
 MAX_HANDSHAKE_ATTEMPTS = 6   # SYN sent at most 6 times, then the client gives up
 MAX_FIN_ATTEMPTS = 8         # FIN sent at most 8 times, then the client gives up
+
+# Fast retransmit: this many duplicate ACKs in a row mean "the oldest segment was lost"
+# (as in TCP: one or two duplicates may just be reordering, three are a strong signal).
+DUPLICATE_ACK_THRESHOLD = 3
+# Give up the transfer after this many timeouts in a row without any new ACK in between.
+MAX_CONSECUTIVE_TIMEOUTS = 15
+SECONDS_TO_MS = 1000.0
 
 
 @dataclass
@@ -115,9 +125,24 @@ class ReliableClient:
         self.next_seq = 0       # number the next new segment will get
         self.next_offset = 0    # first file byte not yet cut into a segment
         self.duplicate_acks = 0  # consecutive duplicate ACKs for send_base - 1
+
+        # Retransmission timer: ONE timer, for the oldest unacknowledged segment (send_base).
+        # None means "not running" (nothing in flight).
+        self.timer_deadline: float | None = None
+        self.consecutive_timeouts = 0
+        # Loss recovery (NewReno style): while recovery_point is not None, we are recovering
+        # from one congestion event; it ends when segment recovery_point is acknowledged.
+        self.recovery_point: int | None = None
+
+        # Sender-side emulation of loss and delay for DATA packets (section 11.1).
+        self.emulator = NetworkEmulator(config.loss_prob, config.delay_ms, config.seed,
+                                        config.drop_segments)
+
         self.counters: dict[str, int] = {
             "data_transmissions": 0, "new_segments": 0, "retransmissions": 0,
-            "acks_new": 0, "acks_duplicate": 0, "acks_old": 0}
+            "retransmissions_timeout": 0, "retransmissions_fast": 0, "retransmissions_partial_ack": 0,
+            "timeouts": 0, "fast_retransmits": 0, "dropped": 0, "dropped_forced": 0,
+            "acks_new": 0, "acks_duplicate": 0, "acks_old": 0, "rtt_samples": 0}
         self.result.counters = self.counters
 
     # ------------------------------------------------------------------ top level
@@ -256,19 +281,64 @@ class ReliableClient:
     def _transfer_data(self) -> bool:
         """Send every segment of the file under the sliding window until all are acknowledged.
 
-        How it works:
-        1. Send new segments while the window allows it.
-        2. Wait for a DATA-ACK (never longer than one timeout) and process it: a new ACK
-           slides the window forward, which allows new segments in the next round.
-        3. Stop when the whole file has been cut and every segment is acknowledged.
+        How it works (one loop iteration, repeated):
+        1. Hand every datagram whose emulated delay is over to the socket.
+        2. Cut and queue new segments while the window allows it.
+        3. Wait for a packet, but only until the next event that needs us: the next queued
+           datagram's release time or the retransmission timer. The loop never sleeps for
+           the emulated delay itself, so many packets can be in the delayed queue at once
+           while ACKs and the timer are still processed (CLAUDE.md rule 15).
+        4. Process the packet (a DATA-ACK slides the window), then check the timer.
+        5. Stop when everything is acknowledged, or after too many timeouts in a row.
         """
         while not self._all_acknowledged():
+            if self.consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS:
+                return self._fail(f"{MAX_CONSECUTIVE_TIMEOUTS} consecutive timeouts without progress")
+            self._release_due_datagrams()
             self._send_new_segments()
-            packet = self._receive(self.config.timeout)
+            self._release_due_datagrams()
+            packet = self._receive(self._seconds_until_next_event())
             if packet is not None:
                 self._handle_packet_during_transfer(packet)
+            if self.timer_deadline is not None and time.monotonic() >= self.timer_deadline:
+                self._handle_timeout()
         self.result.total_segments = self.next_seq
+        discarded = self.emulator.discard_all()
+        if discarded:
+            self.logger.log("QUEUE_DISCARDED", count=discarded, reason="all data acknowledged")
         return True
+
+    def _seconds_until_next_event(self) -> float:
+        """Return how long the loop may wait for a packet before it must act on its own.
+
+        How it works:
+        1. The next events are the release of the first queued datagram and the expiry of
+           the retransmission timer; take the earliest.
+        2. With neither pending, wait one timeout (this only happens briefly, e.g. while
+           the last ACK is on its way).
+
+        Syntax: a list comprehension with ``if`` keeps only the times that are not None.
+        """
+        now = time.monotonic()
+        events = [t for t in (self.emulator.next_release_time(), self.timer_deadline) if t is not None]
+        if not events:
+            return self.config.timeout
+        return max(0.0, min(events) - now)
+
+    def _release_due_datagrams(self) -> None:
+        """Send every queued DATA datagram whose emulated delay has passed.
+
+        How it works:
+        1. ``pop_due`` returns them in FIFO order.
+        2. This ``sendto`` is the moment the packet appears in a PCAP, so DATA_SENT is
+           logged here, with the real time it spent in the queue. The window fields are the
+           ones recorded when the segment was queued (that is when the window was checked).
+        """
+        now = time.monotonic()
+        for item in self.emulator.pop_due(now):
+            self.sock.sendto(item.datagram, self.server_address)
+            self.logger.log("DATA_SENT", queued_ms=round((now - item.queued_at) * SECONDS_TO_MS, 3),
+                            **item.info)
 
     def _all_acknowledged(self) -> bool:
         """Return True when the whole file is cut into segments and every one is acknowledged.
@@ -330,13 +400,17 @@ class ReliableClient:
         return seq
 
     def _transmit(self, seq: int, reason: str) -> None:
-        """Send (or resend) segment ``seq`` and log it.
+        """Hand segment ``seq`` (new or retransmitted) to the emulated network.
 
         How it works:
-        1. Count the transmission and remember when it happened.
-        2. Encode a DATA packet and send it.
-        3. Log DATA_SENT with the fields the dashboard needs to check the window:
-           seq, attempt, size, segments in flight and the allowed window.
+        1. Count the transmission and remember its time. This is the moment the packet
+           ENTERS the delayed queue: the RTT and the timer are measured from here, not from
+           the later ``sendto`` (otherwise the emulated delay would be invisible, rule 18).
+        2. The emulator decides: DROPPED (never sent, logged with its seq) or queued with a
+           delay (DATA_QUEUED; DATA_SENT follows when the delay is over).
+        3. Every DATA event records seq, attempt, size, reason, segments in flight and the
+           allowed window, so a log reader can check that the window was respected.
+        4. If this is the oldest unacknowledged segment, (re)start the timer for it.
         """
         segment = self.segments[seq]
         now = time.monotonic()
@@ -345,9 +419,77 @@ class ReliableClient:
         if segment.transmissions == 1:
             segment.first_sent = now
         self.counters["data_transmissions"] += 1
-        self.sock.sendto(pk.encode(pk.make_data(seq, segment.payload)), self.server_address)
-        self.logger.log("DATA_SENT", seq=seq, attempt=segment.transmissions, size=len(segment.payload),
-                        reason=reason, in_flight=self.in_flight(), allowed_window=self.allowed_window())
+        info = {"seq": seq, "attempt": segment.transmissions, "size": len(segment.payload),
+                "reason": reason, "in_flight": self.in_flight(), "allowed_window": self.allowed_window()}
+        datagram = pk.encode(pk.make_data(seq, segment.payload))
+        decision = self.emulator.submit(datagram, seq, now, info)
+        info["tx_index"] = decision.tx_index
+        if decision.dropped:
+            self.counters["dropped"] += 1
+            self.counters["dropped_forced"] += int(decision.forced)
+            self.logger.log("DROPPED", draw=round(decision.draw, 6), forced=decision.forced, **info)
+        else:
+            self.logger.log("DATA_QUEUED", delay_ms=round(decision.delay_seconds * SECONDS_TO_MS, 3), **info)
+        if seq == self.send_base:
+            self._restart_timer("oldest segment sent" if segment.transmissions == 1 else "retransmission")
+
+    def _retransmit(self, seq: int, reason: str) -> None:
+        """Retransmit segment ``seq`` and count it by reason.
+
+        How it works:
+        1. ``reason`` is "timeout", "fast_retransmit" or "partial_ack"; it is logged in the
+           RETRANSMIT event and carried by the DATA events of this transmission.
+        2. The same bytes as the first transmission are sent again (D-11).
+        """
+        self.counters["retransmissions"] += 1
+        key = {"timeout": "retransmissions_timeout", "fast_retransmit": "retransmissions_fast",
+               "partial_ack": "retransmissions_partial_ack"}[reason]
+        self.counters[key] += 1
+        self.logger.log("RETRANSMIT", seq=seq, attempt=self.segments[seq].transmissions + 1, reason=reason,
+                        in_flight=self.in_flight(), allowed_window=self.allowed_window())
+        self._transmit(seq, reason)
+
+    # ------------------------------------------------------------------ timer
+    def _restart_timer(self, reason: str) -> None:
+        """Point the single retransmission timer at the oldest unacknowledged segment.
+
+        How it works:
+        1. With nothing in flight, stop the timer.
+        2. Otherwise the deadline is the last transmission time of send_base plus the
+           timeout. Called after send_base is (re)transmitted (the timer restarts after a
+           retransmission) and after an ACK advances send_base (the timer moves to the next
+           oldest segment, which keeps its own send time).
+        """
+        if self.send_base >= self.next_seq:
+            if self.timer_deadline is not None:
+                self.logger.log("TIMER_STOPPED", reason="nothing in flight")
+            self.timer_deadline = None
+            return
+        oldest = self.segments[self.send_base]
+        self.timer_deadline = oldest.last_sent + self.config.timeout
+        self.logger.log("TIMER_SET", seq=self.send_base, reason=reason,
+                        expires_in_ms=round((self.timer_deadline - time.monotonic()) * SECONDS_TO_MS, 3))
+
+    def _handle_timeout(self) -> None:
+        """The timer of the oldest unacknowledged segment expired: retransmit it.
+
+        How it works:
+        1. Count the timeout and log it.
+        2. Only the oldest segment is retransmitted: the server buffers out-of-order data,
+           so later segments that arrived do not need to be sent again.
+        3. Enter loss recovery up to the highest segment sent so far: duplicate ACKs from the
+           old window will not start a second reduction, and each partial ACK retransmits the
+           next hole at once instead of waiting for another timeout (D-26).
+        4. The retransmission restarts the timer (inside ``_transmit``).
+        """
+        seq = self.send_base
+        self.consecutive_timeouts += 1
+        self.counters["timeouts"] += 1
+        self.logger.log("TIMEOUT", console=True, seq=seq, consecutive=self.consecutive_timeouts,
+                        in_flight=self.in_flight(), allowed_window=self.allowed_window())
+        self.duplicate_acks = 0
+        self.recovery_point = self.next_seq - 1
+        self._retransmit(seq, "timeout")
 
     def _handle_packet_during_transfer(self, packet: pk.Packet) -> None:
         """Process one packet received while DATA is being sent.
@@ -388,33 +530,82 @@ class ReliableClient:
         if ack >= self.send_base:
             self._handle_new_ack(ack)
         elif ack == self.send_base - 1:
-            self.counters["acks_duplicate"] += 1
-            self.duplicate_acks += 1
-            self.logger.log("ACK_RECEIVED", ack=ack, kind="duplicate", duplicate_count=self.duplicate_acks,
-                            send_base=self.send_base, in_flight=self.in_flight())
+            self._handle_duplicate_ack(ack)
         else:
             self.counters["acks_old"] += 1
             self.logger.log("ACK_RECEIVED", ack=ack, kind="old", send_base=self.send_base)
+
+    def _handle_duplicate_ack(self, ack: int) -> None:
+        """Count a duplicate ACK; the third in a row triggers fast retransmit.
+
+        How it works:
+        1. A duplicate ACK means a later segment reached the server while send_base is still
+           missing. Three in a row are taken as loss of send_base: "packet loss" as opposed
+           to "timeout" in the assignment's terms (D-27).
+        2. Outside recovery: log LOSS_DETECTED, start recovery up to the highest segment
+           sent, and retransmit send_base at once (fast retransmit), without waiting for the
+           timer. Recovery makes several losses in one window count as ONE event.
+        3. Inside recovery (a loss in this window was already handled), do nothing more:
+           partial ACKs and the timer take care of the remaining holes.
+        """
+        self.counters["acks_duplicate"] += 1
+        self.duplicate_acks += 1
+        self.logger.log("ACK_RECEIVED", ack=ack, kind="duplicate", duplicate_count=self.duplicate_acks,
+                        send_base=self.send_base, in_flight=self.in_flight())
+        if self.duplicate_acks != DUPLICATE_ACK_THRESHOLD:
+            return
+        if self.recovery_point is not None:
+            self.logger.log("LOSS_IN_RECOVERY", seq=self.send_base, recovery_point=self.recovery_point,
+                            action="no new congestion event")
+            return
+        self.counters["fast_retransmits"] += 1
+        self.recovery_point = self.next_seq - 1
+        self.logger.log("LOSS_DETECTED", console=True, seq=self.send_base, duplicate_acks=self.duplicate_acks,
+                        recovery_point=self.recovery_point, in_flight=self.in_flight())
+        self._retransmit(self.send_base, "fast_retransmit")
 
     def _handle_new_ack(self, ack: int) -> None:
         """Slide the window forward after an ACK that acknowledges new segments.
 
         How it works:
-        1. Segments send_base..ack are now acknowledged: forget them.
-        2. send_base becomes ack + 1, the oldest segment still unacknowledged.
-        3. The duplicate ACK counter restarts, since the hole (if any) has moved.
+        1. RTT sample (Karn's rule): take one only if none of the newly acknowledged
+           segments was ever retransmitted. A retransmitted segment's ACK cannot be matched
+           to one transmission, and an ACK that jumps over a filled hole arrives long after
+           the later segments were sent; both would corrupt the RTT (D-28).
+        2. Segments send_base..ack are acknowledged: forget them, send_base = ack + 1.
+        3. Reset the duplicate ACK counter and the consecutive-timeout counter (progress).
+        4. Loss recovery: if ack reaches the recovery point, recovery ends; otherwise this is
+           a partial ACK, which means the next segment is also missing: retransmit it now.
+        5. Move the timer to the new oldest unacknowledged segment (or stop it).
 
-        Syntax: ``range(a, b)`` yields a, a+1, ..., b-1; ``dict.pop(key, None)`` removes a
-        key without failing if it is missing.
+        Syntax: ``any(generator)`` is True if at least one item is true. ``range(a, b)`` yields
+        a..b-1. ``dict.pop(key, None)`` removes a key without failing if it is missing.
         """
-        newly_acked = ack - self.send_base + 1
-        for seq in range(self.send_base, ack + 1):
+        now = time.monotonic()
+        acked_range = range(self.send_base, ack + 1)
+        retransmitted = any(self.segments[seq].transmissions > 1 for seq in acked_range)
+        rtt_sample = None if retransmitted else now - self.segments[ack].first_sent
+        newly_acked = len(acked_range)
+        for seq in acked_range:
             self.segments.pop(seq, None)
         self.send_base = ack + 1
         self.duplicate_acks = 0
+        self.consecutive_timeouts = 0
         self.counters["acks_new"] += 1
+        if rtt_sample is not None:
+            self.counters["rtt_samples"] += 1
         self.logger.log("ACK_RECEIVED", ack=ack, kind="new", newly_acked=newly_acked,
-                        send_base=self.send_base, in_flight=self.in_flight())
+                        send_base=self.send_base, in_flight=self.in_flight(),
+                        rtt_ms=None if rtt_sample is None else round(rtt_sample * SECONDS_TO_MS, 3))
+
+        if self.recovery_point is not None:
+            if ack >= self.recovery_point:
+                self.logger.log("RECOVERY_END", ack=ack, recovery_point=self.recovery_point)
+                self.recovery_point = None
+            else:
+                self._retransmit(self.send_base, "partial_ack")
+                return  # _transmit already restarted the timer for send_base
+        self._restart_timer("window advanced")
 
     def _learn_size_announcement(self, packet: pk.Packet) -> None:
         """Record a new ``(limit_from_seq, max_msg_size)`` announcement from a DATA-ACK.

@@ -1,0 +1,13 @@
+# Controlled loss: no random loss, but chosen segments are dropped on purpose.
+# Segment 0 (first) and 9 (middle) once, 17 (near the end) twice, 18 (the last) once.
+# input.txt is 7500 bytes, so at 400 bytes per segment there are 19 segments (0..18).
+message:"./input.txt"
+maximum_msg_size:400
+window_size:4
+timeout:0.5
+dynamic message size:False
+cc:cubic
+loss_prob:0
+delay_ms:50
+seed:1
+drop_segments:0,9,17,17,18

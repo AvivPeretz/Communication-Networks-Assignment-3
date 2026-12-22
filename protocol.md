@@ -180,19 +180,73 @@ retries until the server is free.
 
 ### 3.4 Timer and retransmission
 
-*(Filled in at milestone 4.)*
+- There is **one** timer, for the oldest unacknowledged segment (`send_base`) (D-26).
+- Its deadline is `last transmission time of send_base + timeout`, where `timeout` is the
+  configured value in seconds. The transmission time is the moment the segment **entered
+  the delayed queue** (section 3.7), not the later `sendto`.
+- The timer **restarts** whenever send_base is (re)transmitted, so after a retransmission
+  it runs a full timeout again. It **moves** whenever a new ACK advances send_base: it then
+  times the new oldest segment, from that segment's own transmission time. With nothing in
+  flight it stops.
+- On expiry (`TIMEOUT`): retransmit **only send_base**. The server buffers out-of-order
+  segments, so later ones need not be resent. Then enter loss recovery (3.5) and tell
+  congestion control (3.8).
+- After 15 timeouts in a row without any new ACK, the client gives up.
 
-### 3.5 Loss detection
+### 3.5 Loss detection (fast retransmit) and recovery
 
-*(Filled in at milestone 4.)*
+- **Three duplicate ACKs** in a row (`ack = send_base − 1`) mean send_base was lost:
+  `LOSS_DETECTED`, immediate retransmission of send_base (`reason: fast_retransmit`)
+  without waiting for the timer, and a congestion event for the algorithm (D-27).
+- That starts **recovery** up to `recovery_point = next_seq − 1`, the highest segment sent
+  at that moment. While recovering:
+  - further duplicate ACKs start no new event: several losses in one window are **one**
+    congestion event;
+  - a **partial ACK** (new, but below the recovery point) shows that the next segment is
+    missing as well, and it is retransmitted at once (`reason: partial_ack`);
+  - an ACK at or above the recovery point ends recovery (`RECOVERY_END`).
+- A timeout also starts recovery the same way, so the holes after a timeout are repaired
+  by partial ACKs instead of one timeout each.
+- **RTT samples** (D-28) are taken from a new ACK only if none of the segments it newly
+  acknowledges was ever retransmitted (Karn's rule). That also excludes an ACK that jumped
+  over a filled hole, because the hole was filled by a retransmission. The sample is
+  `now − first transmission time of segment ack`, measured from queue entry, so it includes
+  the emulated delay.
 
 ### 3.6 Dynamic message size
 
-*(Filled in at milestone 4.)*
+- With `dynamic message size:True` the server changes the limit during the transfer
+  (D-12). Each new limit is announced as `(limit_from_seq, max_msg_size)` in every DATA-ACK
+  and applies only to segments numbered `limit_from_seq` and above (D-11).
+- `limit_from_seq = ack + 1 + min(client window, rwnd)`, so it is always above every
+  segment the client has already cut. Retransmissions of older segments keep their older
+  (possibly larger) limit, so they stay legal.
+- The policy cycles through `maximum_msg_size × 1, 1/2, 1/4, 1/2, 1, ...`, switching once the
+  current limit has been in force for 8 segments.
+- The client logs `MSG_SIZE_UPDATE` when it learns a new limit. The server logs it when it
+  announces one, and logs `DATA_REJECTED` if a segment ever exceeds the limit of its number
+  (never seen in the tests).
 
 ### 3.7 Network emulation
 
-*(Filled in at milestone 4.)*
+Applied on the client to **every DATA transmission (new and retransmitted) and nothing
+else**, before `sendto` (D-17):
+
+1. Draw `r` in [0, 1) and a jitter `j`, uniform in ±min(10 ms, delay_ms), always both and in
+   that order, from a dedicated `random.Random(seed)` (D-23, D-24).
+2. If the segment is listed in `drop_segments` (controlled loss, D-25) or `r < loss_prob`,
+   the packet is **dropped**: logged as `DROPPED` with its seq, never queued, never sent,
+   and therefore absent from the PCAP.
+3. Otherwise it enters a **delayed FIFO queue** with release time
+   `max(now + delay_ms + j, release time of the previous packet)` (D-22). The max keeps the
+   order, so jitter never reorders packets.
+4. The main loop never sleeps for the delay. It waits in `select` only until the next
+   release time or the timer deadline, whichever comes first, and sends every due packet
+   (`DATA_SENT`). Many packets can wait in the queue at once.
+
+The same seed and the same order of transmissions give the same drop decisions, so CUBIC
+and Compound face the same network. `tx_index` (1, 2, 3, ... per DATA transmission) and
+`draw` are logged to make that checkable.
 
 ### 3.8 Congestion control
 
@@ -550,3 +604,135 @@ python -m unittest discover -s tests -t . -v
   overtaken by a newer ACK.
 - **Effect:** `client.py`, `_handle_data_ack`.
 - **Checked by:** `tests/test_transfer.py`; milestone 4 fast retransmit tests count duplicate ACKs.
+
+### D-22: Delayed FIFO queue; the loop waits only until the next event
+- **Milestone:** 4
+- **Question:** How is a delay of `delay_ms ± 10 ms` applied without limiting the sender to
+  one packet per delay?
+- **Options:** `time.sleep` before each send; a thread per packet; a queue of
+  (release time, datagram) drained by the main loop.
+- **Decision:** a FIFO queue (`NetworkEmulator`). `submit` gives each surviving packet the
+  release time `max(now + delay, previous release time)`. The main loop computes the time
+  to the next event (first release time or timer deadline), waits in `select` at most that
+  long, and sends everything due. DATA_QUEUED is logged at submit and DATA_SENT at `sendto`.
+- **Why:** sleeping in the loop would allow one packet per delay whatever the window
+  (CLAUDE.md rule 15). Threads would make the order and the logs nondeterministic. The `max`
+  keeps the queue FIFO, because jitter must not reorder packets: reordering would cause false
+  duplicate ACKs (rule 16).
+- **Effect:** `rdt/emulation.py`, `submit`, `pop_due`; `client.py`, `_transfer_data`,
+  `_seconds_until_next_event`, `_release_due_datagrams`.
+- **Checked by:** `tests/test_emulation.py` (`test_fifo_release_times_never_decrease`);
+  `tests/test_reliability.py` (`test_delay_pipelines_and_measures_rtt`: 8 packets queued
+  within 20 ms, sent in the same order 40+ ms later).
+
+### D-23: A dedicated random generator, always two draws per transmission
+- **Milestone:** 4
+- **Question:** How do both algorithms face the same losses, and how is a run repeated?
+- **Options:** the global `random` module; a dedicated generator with a varying number
+  of draws; a dedicated generator with a fixed number of draws.
+- **Decision:** `random.Random(seed)` used only by the emulator. Every DATA transmission
+  draws exactly two numbers, the loss draw and then the jitter, even when the packet is
+  dropped and even when it is a controlled drop.
+- **Why:** with a fixed number of draws per transmission, the n-th transmission always gets
+  the same loss draw, whatever happened before. So the same seed and the same order of
+  transmissions give the same decisions (CLAUDE.md rule 20, milestone 7 check).
+- **Effect:** `rdt/emulation.py`, `NetworkEmulator.submit`.
+- **Checked by:** `tests/test_emulation.py`, `test_same_seed_same_decisions`; milestone 7
+  repeat test.
+
+### D-24: Jitter amplitude is min(10 ms, delay_ms)
+- **Milestone:** 4
+- **Question:** Section 11.1 adds "a random jitter of ±10 ms". With `delay_ms` below 10 the
+  delay could become negative, and with `delay_ms:0` there would still be a delay.
+- **Options:** clamp negative delays to 0; scale the jitter down.
+- **Decision:** the jitter is uniform in `±min(10, delay_ms)` ms. With the default 50 ms it
+  is exactly ±10 ms. With `delay_ms:0` there is no delay at all.
+- **Why:** clamping would pile many packets at exactly zero delay and skew the
+  distribution. Scaling keeps the jitter symmetric and makes `delay_ms:0` mean "no delay",
+  which the fast tests use.
+- **Effect:** `rdt/emulation.py`, `NetworkEmulator.__init__`.
+- **Checked by:** `tests/test_emulation.py`, `test_delay_range`, `test_zero_delay_is_immediate`.
+
+### D-25: Controlled loss through `drop_segments`
+- **Milestone:** 4
+- **Question:** Section 9 asks for a controlled loss scenario. How are chosen segments
+  dropped deterministically?
+- **Options:** a test-only hook; a configuration key.
+- **Decision:** the key `drop_segments:2,5,5` lists segment numbers. Each listing drops one
+  transmission of that segment (5 listed twice: its first two transmissions). The drop goes
+  through the same `DROPPED` path as random loss, before `sendto`.
+- **Why:** the students must be able to record the controlled-loss PCAP with the real
+  programs, so it has to be a configuration option. Using the same path as random loss
+  means the log and the PCAP agree in both cases (CLAUDE.md rule 21).
+- **Effect:** `rdt/config.py`, `parse_drop_segments`; `rdt/emulation.py`, `submit`.
+- **Checked by:** `tests/test_reliability.py`, `ControlledLossTest`; `examples/controlled_loss.txt`.
+
+### D-26: Timer policy: one fixed timer for send_base, moved with the window
+- **Milestone:** 4
+- **Question:** How long is the timeout, which segment does the timer cover, and what
+  happens on expiry?
+- **Options:** fixed timeout from the config, or an adaptive RTO (Jacobson/Karels); restart
+  the timer from "now" when the window moves, or from the new oldest segment's send time;
+  on expiry, resend all in-flight segments (Go-Back-N) or only the oldest.
+- **Decision:**
+  - The timeout is the configured `timeout` in seconds, fixed (no adaptive RTO, no backoff).
+  - One timer for send_base. Deadline = that segment's last transmission time + timeout.
+    It restarts after a retransmission of send_base and moves to the new send_base when a
+    new ACK arrives (or stops when nothing is in flight).
+  - On expiry, only send_base is retransmitted, and the client enters recovery
+    (`recovery_point = next_seq − 1`). Each later partial ACK retransmits the next hole at once.
+  - After `MAX_CONSECUTIVE_TIMEOUTS = 15` timeouts without a new ACK, the transfer fails.
+- **Why:** the assignment gives `timeout` as an input value, so it is used as is. Section 9
+  asks for a timer "for the oldest message", moved "to the next oldest" when the window
+  advances, which is exactly the deadline rule. Retransmitting only the oldest is enough
+  because the server buffers (CLAUDE.md rule 12). Entering recovery after a timeout avoids
+  one full timeout per additional hole.
+- **Effect:** `client.py`, `_restart_timer`, `_handle_timeout`, `_transmit`, `_handle_new_ack`.
+- **Checked by:** `tests/test_reliability.py`, `TimerTest` (three timeouts one timeout
+  apart; TIMER_SET after each retransmission; TIMER_SET for ack+1 after each new ACK),
+  `test_last_segment_dropped`.
+
+### D-27: Loss detection by three duplicate ACKs, NewReno-style recovery
+- **Milestone:** 4
+- **Question:** The assignment separates "packet loss" from "timeout" but does not say how
+  loss is detected. What happens with several losses in one window?
+- **Options:** timeout only; three duplicate ACKs; three duplicate ACKs with recovery.
+- **Decision:** the third duplicate ACK in a row triggers fast retransmit of send_base and
+  one congestion event (`LOSS_DETECTED`), and starts recovery up to the highest segment
+  sent. During recovery, further duplicate ACKs cause no new event (`LOSS_IN_RECOVERY`), and
+  a partial ACK retransmits the next missing segment at once (`reason: partial_ack`).
+- **Why:** with timeouts only, CUBIC's β reduction would never run (CLAUDE.md rule 13).
+  Recovery makes several losses of one window count as one congestion event. The
+  partial-ACK retransmission repairs the second hole without waiting a full timeout.
+- **Effect:** `client.py`, `_handle_duplicate_ack`, `_handle_new_ack`.
+- **Checked by:** `tests/test_reliability.py`: first and middle segment dropped (fast
+  retransmit, no timeout); segments 4 and 6 dropped in one window (one LOSS_DETECTED,
+  second hole by partial ACK).
+
+### D-28: RTT samples from queue entry, Karn's rule, no sample across a filled hole
+- **Milestone:** 4
+- **Question:** When is an RTT sample valid, and where is it measured from?
+- **Options:** sample every new ACK; sample only clean ACKs.
+- **Decision:** the sample is `now − first_sent` of segment `ack`, where `first_sent` is when
+  the segment entered the delayed queue. It is taken only if **none** of the newly
+  acknowledged segments was ever retransmitted. The value is logged as `rtt_ms` in
+  `ACK_RECEIVED` (null when no sample was taken).
+- **Why:** measuring from `sendto` would hide the emulated delay (CLAUDE.md rule 18). A
+  retransmitted segment's ACK cannot be matched to one transmission (Karn). An ACK that
+  jumps over a hole was delayed by the hole, not by the network. With a FIFO queue a hole is
+  always filled by a retransmission, so one test covers both cases (rule 19). Wrong samples
+  would corrupt Compound's RTT and BaseRTT.
+- **Effect:** `client.py`, `_handle_new_ack`.
+- **Checked by:** `tests/test_reliability.py`, `test_no_rtt_sample_from_retransmitted_segment`,
+  `test_delay_pipelines_and_measures_rtt` (samples ≥ 35 ms with 50 ms delay).
+
+### D-29: Copies still queued at the end are discarded
+- **Milestone:** 4
+- **Question:** When every segment is acknowledged, the delayed queue may still hold
+  copies (for example a retransmission whose original was only late). Send them or not?
+- **Options:** keep sending them before FIN; discard them.
+- **Decision:** discard them and log `QUEUE_DISCARDED` with the count.
+- **Why:** they carry nothing the server needs; sending them would only produce duplicates
+  around the FIN.
+- **Effect:** `client.py`, end of `_transfer_data`.
+- **Checked by:** code review (rare in practice; the event appears only when it happens).

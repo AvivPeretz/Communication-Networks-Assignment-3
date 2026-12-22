@@ -1,0 +1,10 @@
+# Dynamic message size: the server changes the limit during the transfer.
+message:"./input.txt"
+maximum_msg_size:200
+window_size:8
+timeout:0.5
+dynamic message size:True
+cc:cubic
+loss_prob:0.02
+delay_ms:50
+seed:5
