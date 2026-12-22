@@ -200,5 +200,47 @@ class CubicInTransferTest(unittest.TestCase):
         self.assertTrue(all(e["in_flight"] <= e["allowed_window"] for e in sent))
 
 
+class CubicEdgeCaseTest(unittest.TestCase):
+    """Fixes from the code review: D-37 and D-38."""
+
+    def test_slow_start_growth_per_ack_is_limited(self) -> None:
+        """One ACK covering 40 segments after a timeout grows cwnd by 2, not to ssthresh.
+
+        How it works:
+        1. Timeout at cwnd 40 (ssthresh 28, cwnd 1), then one ACK for 40 segments.
+        """
+        cubic = cubic_with_window(40.0)
+        cubic.on_timeout(seq=0, now=0.0)
+        cubic.on_ack(newly_acked=40, ack=40, rtt=None, now=0.1)
+        self.assertAlmostEqual(cubic.cwnd, 3.0)
+
+    def test_repeated_timeout_keeps_w_max_and_ssthresh(self) -> None:
+        """A second timeout with no progress does not shrink Wmax to 1 or ssthresh further.
+
+        How it works:
+        1. Timeout at cwnd 20 (Wmax 20, ssthresh 14), then two more timeouts at cwnd 1.
+        """
+        cubic = cubic_with_window(20.0)
+        for _ in range(3):
+            cubic.on_timeout(seq=0, now=0.0)
+        self.assertEqual(cubic.w_max, 20.0)
+        self.assertAlmostEqual(cubic.ssthresh, 14.0)
+        self.assertEqual(cubic.cwnd, 1.0)
+
+    def test_loss_into_slow_start_starts_no_epoch(self) -> None:
+        """A loss at cwnd 2 leaves cwnd 1.4 < ssthresh 2: slow start, no stale epoch.
+
+        How it works:
+        1. The epoch must start only when congestion avoidance starts (D-31).
+        """
+        cubic = cubic_with_window(2.0)
+        cubic.on_loss(seq=0, now=5.0)
+        self.assertEqual(cubic.phase(), "slow_start")
+        self.assertIsNone(cubic.epoch_start)
+        cubic.on_ack(newly_acked=1, ack=1, rtt=None, now=9.0)    # reaches ssthresh 2
+        cubic.on_ack(newly_acked=1, ack=2, rtt=None, now=9.0)    # first avoidance ACK
+        self.assertEqual(cubic.epoch_start, 9.0)
+
+
 if __name__ == "__main__":
     unittest.main()

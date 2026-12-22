@@ -24,6 +24,7 @@ INITIAL_SSTHRESH = 64.0  # "arbitrarily high ... say 64 packets" (section 11.2)
 MIN_CWND = 1.0           # the window never goes below one segment
 MIN_SSTHRESH = 2.0       # a reduction never sets ssthresh below two segments
 LOG_DECIMALS = 4         # window values are rounded to this many decimals in the log
+SLOW_START_ACK_LIMIT = 2  # one ACK grows cwnd by at most 2 segments in slow start (RFC 3465, D-37)
 
 
 class CongestionControl(ABC):
@@ -55,7 +56,11 @@ class CongestionControl(ABC):
     # ------------------------------------------------------------------ interface
     @abstractmethod
     def window(self) -> float:
-        """Return the congestion window in segments (a float; the client rounds it down)."""
+        """Return the congestion window in segments (a float; the client rounds it down).
+
+        How it works:
+        1. Each algorithm returns its own window (CUBIC: cwnd; Compound: cwnd + dwnd).
+        """
 
     @abstractmethod
     def on_ack(self, newly_acked: int, ack: int, rtt: float | None, now: float) -> None:
@@ -63,19 +68,35 @@ class CongestionControl(ABC):
 
         ``rtt`` is the RTT sample in seconds, or None when no valid sample exists (D-28).
         ``now`` is the monotonic time in seconds.
+
+        How it works:
+        1. Called by the client for every new ACK, partial ACKs during recovery included.
+        2. The algorithm grows its window (slow start or congestion avoidance) and logs it.
         """
 
     @abstractmethod
     def on_loss(self, seq: int, now: float) -> None:
-        """React to a loss detected by three duplicate ACKs (one congestion event)."""
+        """React to a loss detected by three duplicate ACKs (one congestion event).
+
+        How it works:
+        1. Called once per recovery, so several losses in one window reduce the window once.
+        """
 
     @abstractmethod
     def on_timeout(self, seq: int, now: float) -> None:
-        """React to a retransmission timeout (a severe congestion signal)."""
+        """React to a retransmission timeout (a severe congestion signal).
+
+        How it works:
+        1. Called on every timeout; the algorithm returns to cwnd = 1 and slow start.
+        """
 
     @abstractmethod
     def state(self) -> dict[str, Any]:
-        """Return the algorithm's variables, for the log."""
+        """Return the algorithm's variables, for the log.
+
+        How it works:
+        1. A dictionary of rounded values; it is merged into every CWND_CHANGE event.
+        """
 
     # ------------------------------------------------------------------ helpers
     def in_slow_start(self) -> bool:
@@ -85,6 +106,27 @@ class CongestionControl(ABC):
         1. The classic TCP rule: below ssthresh the window grows exponentially.
         """
         return self.cwnd < self.ssthresh
+
+    def slow_start_increase(self, newly_acked: int) -> float:
+        """Return how much one ACK grows cwnd in slow start: one per segment, at most 2.
+
+        How it works:
+        1. Slow start adds one segment per acknowledged segment, so cwnd doubles per RTT.
+        2. One ACK that jumps over many segments (a hole filled after a timeout) must not
+           lift cwnd from 1 to ssthresh at once; Appropriate Byte Counting (RFC 3465)
+           limits the increase per ACK to 2 segments (D-37).
+        """
+        return float(min(newly_acked, SLOW_START_ACK_LIMIT))
+
+    def is_backed_off(self) -> bool:
+        """Return True if the window is already at its minimum after an earlier timeout.
+
+        How it works:
+        1. After a timeout cwnd = 1, and any new ACK in slow start grows it. A second
+           timeout while the window is still 1 therefore means no progress since the
+           first one: the same loss, timed out again (D-38).
+        """
+        return self.window() <= MIN_CWND
 
     def phase(self) -> str:
         """Return the current phase name, as written in the log.

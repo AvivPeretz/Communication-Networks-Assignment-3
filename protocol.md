@@ -1013,7 +1013,7 @@ It prints the five metrics for each loss level, writes `results/window_loss_<p>.
   - The file: 2000 segments give hundreds of round trips. Binary content also checks
     byte-exact transfer.
   - The timeout: 0.3 s is a few RTTs (about 40–70 ms). The protocol has no adaptive RTO
-    (D-19), so a larger timeout would only stretch every timeout-recovered loss.
+    (D-26), so a larger timeout would only stretch every timeout-recovered loss.
 - **Effect:** `compare.py`; `examples/cubic_compare.txt` and `examples/compound_compare.txt`
   for manual runs.
 - **Checked by:** `python compare.py`, where all four files arrive intact and both same-seed
@@ -1021,8 +1021,8 @@ It prints the five metrics for each loss level, writes `results/window_loss_<p>.
 
 ### D-36: CUBIC without a TCP-friendly region regrows slowly at small windows (observed)
 - **Milestone:** 7
-- **Question:** In the comparison at 2% loss, CUBIC averaged about 4 segments and had 25
-  timeouts, against Compound's 14 segments and 1 timeout. Is this a bug?
+- **Question:** In the comparison at 2% loss, CUBIC averaged 3.85 segments and had 27
+  timeouts, against Compound's 15.4 segments and 1 timeout. Is this a bug?
 - **Options:** add Linux CUBIC's TCP-friendly region; keep the section 11.2 algorithm
   and explain the result.
 - **Decision:** keep the section 11.2 algorithm (D-31). No TCP-friendly region.
@@ -1036,7 +1036,73 @@ It prints the five metrics for each loss level, writes `results/window_loss_<p>.
   - Real CUBIC adds the TCP-friendly region for exactly this short-RTT case. The
     assignment does not ask for it, and CLAUDE.md forbids extra algorithms.
   - At 0.5% loss both runs had 0 timeouts. Compound still finished in half the time
-    (6.6 s against 13.2 s), mainly through dwnd.
+    (6.35 s against 13.25 s), mainly through dwnd.
 - **Effect:** none in code. This explains the comparison results.
 - **Checked by:** `results/window_loss_0.02.png` and `results/loss_0.02/cubic/client.jsonl`
-  (42 `CUBIC_EPOCH_START` events; once Wmax fell to 2.4–3.8 segments, K was 1.0–1.4 s, that is 20–28 RTTs).
+  (41 `CUBIC_EPOCH_START` events; with Wmax at 2.0–3.9 segments, K was 0.4–1.4 s, up to
+  about 28 RTTs; the shorter K values are epochs starting at ssthresh after a timeout).
+
+### D-37: Slow start grows by at most 2 segments per ACK (Appropriate Byte Counting)
+- **Milestone:** 7 (found in the final code review)
+- **Question:** After a timeout, the retransmission fills a hole and one cumulative ACK
+  may acknowledge dozens of segments. Should slow start add all of them to cwnd?
+- **Options:** `cwnd += newly_acked`; `cwnd += min(newly_acked, 2)` (RFC 3465, L = 2).
+- **Decision:** at most 2 segments per ACK in slow start, for both algorithms
+  (`CongestionControl.slow_start_increase`).
+- **Why:** with the unlimited rule, one ACK lifted cwnd from 1 straight to ssthresh. A
+  timeout then had no real "return to cwnd = 1" (section 11.2), and the sender burst
+  dozens of segments at once. The limit keeps slow start's normal doubling per RTT,
+  because ACKs normally cover 1–2 segments each.
+- **Effect:** `rdt/congestion/base.py`, `slow_start_increase` and `SLOW_START_ACK_LIMIT`;
+  `on_ack` in `cubic.py` and `compound.py`.
+- **Checked by:** `test_slow_start_growth_per_ack_is_limited` in `tests/test_cubic.py`
+  and `tests/test_compound.py`.
+
+### D-38: Repeated timeouts and losses at tiny windows (refines D-31 and D-34)
+- **Milestone:** 7 (found in the final code review)
+- **Question:**
+  - (a) When the same loss times out again (cwnd is still 1), should Wmax and ssthresh be
+    reduced again?
+  - (b) CUBIC: if a loss at cwnd < 2.86 leaves cwnd below the minimum ssthresh of 2, the
+    sender is back in slow start. When does the W(t) epoch start?
+- **Options:**
+  - For (a): reduce on every timeout; reduce only on the first timeout without progress.
+  - For (b): start the epoch at the loss anyway; start it when avoidance starts.
+- **Decision:**
+  - (a) A timeout while the window is already 1 (`is_backed_off`) keeps Wmax and ssthresh.
+    Only cwnd is set to 1 again (it already is), and Compound's dwnd stays 0. This matches
+    Linux, which does not recompute ssthresh for repeated timeouts of the same data.
+  - (b) In that case, CUBIC clears the epoch. A new one starts on the first ACK in
+    congestion avoidance, as D-31 says.
+- **Why:**
+  - (a) Without this, a cascade of timeouts set Wmax = 1 and ssthresh = 2. That erased
+    the memory of the window before the congestion, so K and the plateau became
+    meaningless. A window of 1 that has not grown means no ACK arrived, so this is the
+    same congestion event, not a new one.
+  - (b) Otherwise, when slow start ended, `t` was measured from an old loss.
+- **Effect:** `rdt/congestion/base.py`, `is_backed_off`; `cubic.py`, `on_loss` and `on_timeout`;
+  `compound.py`, `on_timeout`.
+- **Checked by:** `test_repeated_timeout_keeps_w_max_and_ssthresh`,
+  `test_loss_into_slow_start_starts_no_epoch` (`tests/test_cubic.py`), and
+  `test_repeated_timeout_keeps_ssthresh` (`tests/test_compound.py`).
+
+### D-39: Code review findings not acted on
+- **Milestone:** 7
+- **Question:** The final review also flagged four further points. Do they need changes?
+- **Decision and why:**
+  - *A partial ACK after a timeout might retransmit a segment that is only delayed.* It
+    cannot: the delayed queue is FIFO (D-22), and every segment queued before the
+    retransmission is released before it. So when the retransmission's ACK arrives,
+    every earlier copy has already reached the server, and a partial ACK means a real
+    hole.
+  - *An ACK that jumps over a filled hole gives an inflated RTT.* Without reordering
+    (FIFO), a hole is filled only by a retransmission. The acknowledged range then
+    contains a retransmitted segment, and Karn's rule already discards the sample (D-28).
+  - *The server ignores a FIN that arrives before all data.* The client sends FIN only
+    after every segment is acknowledged, so this cannot happen in a correct run.
+  - *A SYN-ACK with `limit_from_seq` other than 0.* The server always sends 0 in a
+    SYN-ACK (D-11), so this is unreachable.
+  - Also fixed in the same review: the client's `sendto` now survives a Windows
+    `ConnectionResetError` (`client.py`, `_sendto`).
+- **Effect:** none, except `_sendto`.
+- **Checked by:** reasoning above; `tests/test_reliability.py` (partial ACK test).

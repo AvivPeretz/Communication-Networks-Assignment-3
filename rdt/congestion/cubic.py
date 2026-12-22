@@ -109,7 +109,7 @@ class Cubic(CongestionControl):
         """
         old = self.window()
         if self.in_slow_start():
-            self.cwnd = min(self.cwnd + newly_acked, self.ssthresh)
+            self.cwnd = min(self.cwnd + self.slow_start_increase(newly_acked), self.ssthresh)
             cause = "slow_start"
         else:
             if self.epoch_start is None:
@@ -128,14 +128,19 @@ class Cubic(CongestionControl):
         1. Remember the window before the reduction: Wmax = cwnd.
         2. cwnd = beta * cwnd (70 % of its value), never below 1 segment.
         3. ssthresh = the new cwnd (at least 2), so growth continues in congestion avoidance.
-        4. Start a new epoch now: K = cbrt(Wmax * (1 - beta) / C).
+        4. Start a new epoch now: K = cbrt(Wmax * (1 - beta) / C). Exception: if the window
+           was so small that the new cwnd is below the minimum ssthresh of 2, the sender is
+           back in slow start; then the epoch starts when slow start ends (D-31, D-38).
         """
         old = self.window()
         self.w_max = self.cwnd
         self.cwnd = max(MIN_CWND, self.cwnd * CUBIC_BETA)
         self.ssthresh = max(MIN_SSTHRESH, self.cwnd)
         self.last_t = 0.0
-        self.start_epoch(now)
+        if self.in_slow_start():
+            self.epoch_start = None
+        else:
+            self.start_epoch(now)
         self._record(old, "loss", seq=seq)
 
     def on_timeout(self, seq: int, now: float) -> None:
@@ -146,10 +151,13 @@ class Cubic(CongestionControl):
         2. cwnd = 1 segment, as the assignment requires, and slow start begins again.
         3. The epoch is cleared; a new one starts when slow start reaches ssthresh, with
            K computed from Wmax and the window at that moment (D-31).
+        4. A repeated timeout with no progress since the last one (cwnd still 1) keeps
+           Wmax and ssthresh: the congestion was already counted (D-38).
         """
         old = self.window()
-        self.w_max = self.cwnd
-        self.ssthresh = max(MIN_SSTHRESH, self.cwnd * CUBIC_BETA)
+        if not self.is_backed_off():
+            self.w_max = self.cwnd
+            self.ssthresh = max(MIN_SSTHRESH, self.cwnd * CUBIC_BETA)
         self.cwnd = MIN_CWND
         self.epoch_start = None
         self.last_t = 0.0

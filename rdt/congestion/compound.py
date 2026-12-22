@@ -110,7 +110,8 @@ class Compound(CongestionControl):
 
         How it works:
         1. Take the RTT sample (updates RTT and BaseRTT).
-        2. Slow start: cwnd += newly acknowledged segments, up to ssthresh; dwnd is frozen.
+        2. Slow start: cwnd += newly acknowledged segments (at most 2 per ACK, D-37), up to
+           ssthresh; dwnd is frozen.
         3. Congestion avoidance: cwnd += newly_acked / wnd (about +1 segment per RTT).
            If at least one RTT passed since the last dwnd update, run the delay-based step.
         4. Keep both within their limits and log the change, with RTT, BaseRTT, diff,
@@ -120,7 +121,7 @@ class Compound(CongestionControl):
         self._take_rtt_sample(rtt)
         cause = "slow_start"
         if self.in_slow_start():
-            self.cwnd = min(self.cwnd + newly_acked, self.ssthresh)
+            self.cwnd = min(self.cwnd + self.slow_start_increase(newly_acked), self.ssthresh)
         else:
             cause = "congestion_avoidance"
             self.cwnd += newly_acked / self.window()
@@ -197,9 +198,12 @@ class Compound(CongestionControl):
         1. ssthresh = half the total window (at least 2).
         2. cwnd = 1 and dwnd = 0: the delay-based part starts again from nothing, and only
            grows again once slow start has ended.
+        3. A repeated timeout with no progress since the last one (window still 1) keeps
+           ssthresh: the congestion was already counted (D-38).
         """
         old = self.window()
-        self.ssthresh = max(MIN_SSTHRESH, old * (1 - CTCP_BETA))
+        if not self.is_backed_off():
+            self.ssthresh = max(MIN_SSTHRESH, old * (1 - CTCP_BETA))
         self.cwnd = MIN_CWND
         self.dwnd = 0.0
         self.last_dwnd_update = None

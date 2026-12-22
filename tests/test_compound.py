@@ -232,5 +232,31 @@ class CompoundTransferTest(unittest.TestCase):
                             for e in run.client("CWND_CHANGE")))
 
 
+class CompoundEdgeCaseTest(unittest.TestCase):
+    """Fixes from the code review: D-37 and D-38."""
+
+    def test_slow_start_growth_per_ack_is_limited(self) -> None:
+        """After a timeout, one ACK for 30 segments grows cwnd from 1 to 3.
+
+        How it works:
+        1. Same rule as CUBIC (shared helper in the base class).
+        """
+        ctcp = compound_in_avoidance(20.0, 10.0)
+        ctcp.on_timeout(seq=0, now=0.0)
+        ctcp.on_ack(newly_acked=30, ack=30, rtt=None, now=0.1)
+        self.assertAlmostEqual(ctcp.cwnd, 3.0)
+
+    def test_repeated_timeout_keeps_ssthresh(self) -> None:
+        """A second timeout at window 1 keeps ssthresh = 15 (it is not cut to 2).
+
+        How it works:
+        1. Timeout at wnd 30, then another with no progress.
+        """
+        ctcp = compound_in_avoidance(20.0, 10.0)
+        ctcp.on_timeout(seq=0, now=0.0)
+        ctcp.on_timeout(seq=0, now=0.3)
+        self.assertAlmostEqual(ctcp.ssthresh, 15.0)
+
+
 if __name__ == "__main__":
     unittest.main()

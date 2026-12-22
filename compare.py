@@ -234,7 +234,7 @@ def same_seed_check(first: RunResult, second: RunResult) -> tuple[bool, int]:
 
     How it works:
     1. The emulator draws exactly twice per DATA transmission, so the k-th transmission's
-       decision depends only on the seed and k (D-26), whatever the algorithm sends.
+       decision depends only on the seed and k (D-23), whatever the algorithm sends.
     2. Compare decisions on the indices present in both runs; return (all equal, count).
     """
     common = sorted(set(first.loss_decisions) & set(second.loss_decisions))
@@ -260,7 +260,11 @@ def print_table(results: list[RunResult]) -> None:
        reductions by cause; the full development is in the graph.
     """
     def cell(result: RunResult, key: str) -> Any:
-        """Return one value from a run's TRANSFER_END summary."""
+        """Return one value from a run's TRANSFER_END summary.
+
+        How it works:
+        1. A nested helper: it shortens the table rows below and is used nowhere else.
+        """
         return result.summary[key]
 
     rows = [

@@ -197,8 +197,23 @@ class ReliableClient:
            applies loss and delay to DATA packets only (D-17).
         2. Log "<TYPE>_SENT" with the attempt number.
         """
-        self.sock.sendto(pk.encode(packet), self.server_address)
+        self._sendto(pk.encode(packet))
         self.logger.log(f"{packet.type}_SENT", attempt=attempt, **pk.describe(packet))
+
+    def _sendto(self, datagram: bytes) -> None:
+        """Hand one datagram to the UDP socket, surviving a Windows "connection reset".
+
+        How it works:
+        1. On Windows, a UDP socket may report an earlier ICMP "port unreachable" as
+           ConnectionResetError on a later call. UDP has no connection, so the error is
+           logged and the datagram counts as lost: the timer will retransmit it.
+
+        Syntax: ``try/except`` catches the exception instead of letting it end the program.
+        """
+        try:
+            self.sock.sendto(datagram, self.server_address)
+        except ConnectionResetError as error:
+            self.logger.log("SEND_ERROR", error=str(error))
 
     def _receive(self, timeout: float) -> pk.Packet | None:
         """Wait up to ``timeout`` seconds for one valid packet from the server.
@@ -343,7 +358,7 @@ class ReliableClient:
         """
         now = time.monotonic()
         for item in self.emulator.pop_due(now):
-            self.sock.sendto(item.datagram, self.server_address)
+            self._sendto(item.datagram)
             self.logger.log("DATA_SENT", queued_ms=round((now - item.queued_at) * SECONDS_TO_MS, 3),
                             **item.info)
 
