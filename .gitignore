@@ -1,0 +1,9 @@
+# Everything a run generates stays out of git.
+logs/
+received/
+results/
+captures/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store

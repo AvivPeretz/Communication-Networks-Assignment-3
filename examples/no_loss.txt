@@ -1,0 +1,11 @@
+# A correct run without deliberate loss. loss_prob must be 0 explicitly,
+# because its default is 0.02.
+message:"./input.txt"
+maximum_msg_size:400
+window_size:4
+timeout:1
+dynamic message size:False
+cc:cubic
+loss_prob:0
+delay_ms:50
+seed:1
